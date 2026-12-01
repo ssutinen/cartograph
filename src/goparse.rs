@@ -14,9 +14,14 @@ struct State<'a> {
     calls: Vec<CallSite>,
     structs: HashMap<String, HashMap<String, String>>,
     field_refs: HashMap<String, Vec<String>>,
+    results: HashMap<String, Vec<String>>,
 }
 
 pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
+    parse_go_shared(path, src, &HashMap::new())
+}
+
+pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, Vec<String>>) -> ParsedFile {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_go::LANGUAGE.into())
@@ -35,6 +40,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         calls: Vec::new(),
         structs: HashMap::new(),
         field_refs: HashMap::new(),
+        results: shared_results.clone(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -48,6 +54,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         calls: st.calls,
         structs: st.structs,
         field_refs: st.field_refs,
+        results: st.results,
     }
 }
 
@@ -125,6 +132,23 @@ fn receiver_info(node: Node, src: &[u8]) -> (String, String) {
         }
     }
     (String::new(), String::new())
+}
+
+fn parse_results(node: Node, src: &[u8]) -> Vec<String> {
+    if node.kind() == "parameter_list" {
+        let mut out = Vec::new();
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if ch.kind() == "parameter_declaration" {
+                if let Some(t) = ch.child_by_field_name("type") {
+                    out.push(text(t, src));
+                }
+            }
+        }
+        out
+    } else {
+        vec![text(node, src)]
+    }
 }
 
 fn parse_params(node: Node, src: &[u8]) -> HashMap<String, String> {
@@ -262,6 +286,9 @@ fn visit(node: Node, st: &mut State) {
                 let q = qual(&st.scope, &name);
                 let is_test = st.src_path.ends_with("_test.go") && name.starts_with("Test");
                 add_symbol(st, node, "fn", name, false, is_test);
+                if let Some(res) = node.child_by_field_name("result") {
+                    st.results.insert(q.clone(), parse_results(res, st.src));
+                }
                 st.caller.push(q);
                 if let Some(params) = node.child_by_field_name("parameters") {
                     st.locals.push(parse_params(params, st.src));
@@ -287,6 +314,9 @@ fn visit(node: Node, st: &mut State) {
                     st.scope.push(rtype.clone());
                     add_symbol(st, node, "fn", name.clone(), true, false);
                     let q = qual(&st.scope, &name);
+                    if let Some(res) = node.child_by_field_name("result") {
+                        st.results.insert(q.clone(), parse_results(res, st.src));
+                    }
                     st.caller.push(q);
                     st.recv.push((rvar.clone(), rtype.clone()));
                     let mut scope = HashMap::new();
@@ -372,6 +402,55 @@ fn visit(node: Node, st: &mut State) {
                                 for n in names {
                                     if !entry.contains(&n) {
                                         entry.push(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "short_var_declaration" => {
+            fn unwrap_list<'a>(n: Node<'a>) -> Vec<Node<'a>> {
+                if n.kind() == "expression_list" {
+                    (0..n.named_child_count()).filter_map(|i| n.named_child(i as u32)).collect()
+                } else {
+                    vec![n]
+                }
+            }
+            if let (Some(lhs), Some(rhs)) = (node.child_by_field_name("left"), node.child_by_field_name("right")) {
+                let lefts = unwrap_list(lhs);
+                let rights = unwrap_list(rhs);
+                if rights.len() == 1 && rights[0].kind() == "call_expression" {
+                    if let Some(f) = rights[0].child_by_field_name("function") {
+                        let key = match f.kind() {
+                            "identifier" => text(f, st.src),
+                            "selector_expression" => {
+                                let recv = f.child_by_field_name("operand").map(|o| text(o, st.src)).unwrap_or_default();
+                                let field = f.child_by_field_name("field").map(|x| text(x, st.src)).unwrap_or_default();
+                                let parts: Vec<&str> = recv.split('.').collect();
+                                let (self_var, self_ty) = st.recv.last().cloned().unwrap_or_default();
+                                if parts.len() == 2 && parts[0] == self_var && !self_ty.is_empty() {
+                                    st.structs
+                                        .get(&self_ty)
+                                        .and_then(|flds| flds.get(parts[1]))
+                                        .map(|t| format!("{}::{}", t.trim_start_matches('*').rsplit('.').next().unwrap_or(t), field))
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        if !key.is_empty() {
+                            if let Some(res) = st.results.get(&key).cloned() {
+                                if let Some(scope) = st.locals.last_mut() {
+                                    for (i, l) in lefts.iter().enumerate() {
+                                        if l.kind() == "identifier" {
+                                            if let Some(ty) = res.get(i) {
+                                                scope.insert(text(*l, st.src), ty.clone());
+                                            }
+                                        }
                                     }
                                 }
                             }
