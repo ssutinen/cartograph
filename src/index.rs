@@ -158,6 +158,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             calls: v.calls.clone(),
             structs: v.structs.clone(),
             field_refs: v.field_refs.clone(),
+            results: v.results.clone(),
         });
     }
 

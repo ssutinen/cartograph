@@ -715,7 +715,7 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     fs::write(dir.join("go.mod"), "module example.com/mux\n\ngo 1.27\n").unwrap();
     fs::write(
         dir.join("mux.go"),
-        "package mux\n\nimport (\n\t\"net/http\"\n\t\"sync\"\n)\n\ntype Mux struct {\n\tpool    sync.Pool\n\ttree    *node\n\thandler http.Handler\n}\n\ntype node struct{}\n\nfunc (n *node) FindRoute() {}\n\nfunc (mx *Mux) Get(pattern string) {}\n\nfunc (mx *Mux) NotFoundHandler() {}\n\nfunc (mx *Mux) routeHTTP() {}\n\nfunc (mx *Mux) updateRouteHandler() {\n\tmx.handler = http.HandlerFunc(mx.routeHTTP)\n}\n\nfunc (mx *Mux) ServeHTTP() {\n\tmx.pool.Get()\n\tmx.NotFoundHandler()\n\tmx.tree.FindRoute()\n\tmx.handler.ServeHTTP()\n}\n\nfunc (mx *Mux) Run(h http.Handler, n *node) {\n\th.ServeHTTP()\n\tn.FindRoute()\n}\n",
+        "package mux\n\nimport (\n\t\"net/http\"\n\t\"sync\"\n)\n\ntype Mux struct {\n\tpool    sync.Pool\n\ttree    *node\n\thandler http.Handler\n}\n\ntype node struct{}\n\nfunc (n *node) FindRoute() (*node, http.Handler) { return n, nil }\n\nfunc (mx *Mux) Get(pattern string) {}\n\nfunc (mx *Mux) NotFoundHandler() {}\n\nfunc (mx *Mux) routeHTTP() {}\n\nfunc (mx *Mux) updateRouteHandler() {\n\tmx.handler = http.HandlerFunc(mx.routeHTTP)\n}\n\nfunc (mx *Mux) ServeHTTP() {\n\tmx.pool.Get()\n\tmx.NotFoundHandler()\n\tmx.tree.FindRoute()\n\tmx.handler.ServeHTTP()\n}\n\nfunc (mx *Mux) Run(h http.Handler, n *node) {\n\th.ServeHTTP()\n\tn.FindRoute()\n}\n\nfunc (mx *Mux) Route() {\n\t_, h := mx.tree.FindRoute()\n\th.ServeHTTP()\n}\n",
     )
     .unwrap();
     fs::write(
@@ -764,6 +764,19 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     assert!(
         rtos.contains(&"symbol:mux.go::node::FindRoute"),
         "n.FindRoute() with n *node (param type) must resolve to node::FindRoute: {rtos:?}"
+    );
+
+    let o = query(&graph, &["deps", "symbol:mux.go::Mux::Route", "--out", "--type", "calls", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let redges = v["edges"].as_array().unwrap();
+    let rtos: Vec<&str> = redges.iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert!(
+        rtos.contains(&"symbol:mux.go::node::FindRoute"),
+        "mx.tree.FindRoute() must resolve via struct field type: {rtos:?}"
+    );
+    assert!(
+        !rtos.contains(&"symbol:mux.go::Mux::ServeHTTP"),
+        "h.ServeHTTP() with h inferred as http.Handler (FindRoute result) must not match Mux::ServeHTTP: {rtos:?}"
     );
 
     let o = query(&graph, &["list", "--kind", "test"]);

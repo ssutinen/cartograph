@@ -13,10 +13,19 @@ pub fn parse_all(
 ) -> Result<(BTreeMap<String, ParsedFile>, BTreeMap<String, String>), String> {
     let mut parsed: BTreeMap<String, ParsedFile> = BTreeMap::new();
     let mut lang_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut shared_results: HashMap<String, Vec<String>> = HashMap::new();
     for f in go {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
-        parsed.insert(f.clone(), goparse::parse_go(f, &src));
+        let pf = goparse::parse_go(f, &src);
+        shared_results.extend(pf.results.clone());
+        parsed.insert(f.clone(), pf);
         lang_of.insert(f.clone(), "go".to_string());
+    }
+    if !shared_results.is_empty() {
+        for f in go {
+            let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
+            parsed.insert(f.clone(), goparse::parse_go_shared(f, &src, &shared_results));
+        }
     }
     for f in ts {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
