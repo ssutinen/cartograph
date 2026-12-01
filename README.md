@@ -58,6 +58,8 @@ carto query grep <pattern> [--path PREFIX] [--limit N] # full-text over the sour
 
 Note: `.carto/sources/` keeps a copy of every indexed file as of the last `carto index`, so a plain `grep -r` from the repo root matches each file twice and can resurrect deleted files. Use `rg` or `git grep` instead — they skip `.carto` because it is gitignored.
 
+TS import specifiers resolve beyond `./`/`../`: `compilerOptions.paths` (+`baseUrl`) from `tsconfig.json`/`jsconfig.json` (JSONC comments tolerated), `imports` from `package.json`, and the SvelteKit `#lib` → `src/lib` convention for packages containing `svelte.config.js`.
+
 `deps` items are edges plus an `id` field naming the neighbor node reached and a `node` card
 (`label`, `signature`, `loc`, `package`); `impact` and `subgraph` items carry the same card inline,
 so one hop shows what a neighbor is. Traversal prefers semantic edges (`calls`, `imports`, `tests`,

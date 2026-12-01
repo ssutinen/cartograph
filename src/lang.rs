@@ -176,6 +176,7 @@ pub fn resolve_uses(
     file_imports: &mut HashMap<String, Vec<String>>,
     pkg_actual: &mut HashMap<String, std::collections::BTreeSet<String>>,
     externals: &mut HashMap<String, std::collections::BTreeSet<String>>,
+    aliases: &[crate::tsconfig::TsAlias],
 ) {
     for (f, pf) in parsed {
         let pkg = file_pkg.get(f).cloned().unwrap_or_default();
@@ -208,12 +209,10 @@ pub fn resolve_uses(
                     }
                 }
             } else {
-                if raw.starts_with("./") || raw.starts_with("../") {
-                    if let Some(target) = resolve_ts_import(f, raw, ts_files) {
-                        if target != *f {
-                            g.add_edge(&format!("file:{f}"), &format!("file:{target}"), EDGE_IMPORTS, CONF_CERTAIN, None);
-                            file_imports.entry(f.clone()).or_default().push(target);
-                        }
+                if let Some(target) = crate::tsconfig::resolve_ts_specifier(f, raw, ts_files, aliases) {
+                    if target != *f {
+                        g.add_edge(&format!("file:{f}"), &format!("file:{target}"), EDGE_IMPORTS, CONF_CERTAIN, None);
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 } else {
                     let root_seg = raw.split('/').next().unwrap_or("").to_string();
@@ -239,18 +238,17 @@ fn go_files_in_package(g: &Graph, pkg_id: &str) -> Vec<String> {
 pub fn ts_import_binding_maps(
     parsed: &BTreeMap<String, ParsedFile>,
     ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
 ) -> (HashMap<String, Vec<(String, String)>>, HashMap<String, Vec<(String, String)>>) {
     let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut namespaces: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (f, pf) in parsed {
         for b in &pf.import_bindings {
-            if b.source.starts_with("./") || b.source.starts_with("../") {
-                if let Some(target) = resolve_ts_import(f, &b.source, ts_files) {
-                    if b.namespace {
-                        namespaces.entry(f.clone()).or_default().push((b.local.clone(), target));
-                    } else {
-                        names.entry(f.clone()).or_default().push((b.local.clone(), target));
-                    }
+            if let Some(target) = crate::tsconfig::resolve_ts_specifier(f, &b.source, ts_files, aliases) {
+                if b.namespace {
+                    namespaces.entry(f.clone()).or_default().push((b.local.clone(), target));
+                } else {
+                    names.entry(f.clone()).or_default().push((b.local.clone(), target));
                 }
             }
         }
