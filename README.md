@@ -95,6 +95,7 @@ The graph is the map of what *can* happen; traces are the journal of what *did*.
 ```
 carto trace adapt cargo-test [--input FILE]           # translate `cargo test` output into .carto/traces/*.trace (spans certain)
 carto trace adapt llvm-cov --input coverage.json       # translate `cargo llvm-cov --json` function coverage into execute events (certain)
+carto trace adapt go-test --input go-test.json --root .  # translate `go test -json` into span events (certain; package→dir via go.mod, Elapsed→duration)
 carto trace record [--check]                           # validate schema, resolve IDs against graph.db, report findings (--check exits 1 on findings; advisory only)
 carto trace merge [--session GLOB] [--out .carto/observed.db]   # fold sessions into observed.db (idempotent per session, always rebuildable)
 carto trace forget --before YYYY-MM-DD                 # prune old local trace files (hygiene, not policy)
