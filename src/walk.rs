@@ -1,0 +1,104 @@
+use crate::config::{self, CartoConfig};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub struct Discovered {
+    pub rust: Vec<String>,
+    pub docs: Vec<String>,
+    pub manifests: Vec<String>,
+    pub skipped: BTreeMap<String, u64>,
+}
+
+const HARD_SKIP_COMPONENTS: [&str; 4] = [".git", "target", "node_modules", ".carto"];
+
+fn is_ignored(rel: &str, cfg: &CartoConfig) -> bool {
+    for comp in rel.split('/') {
+        if HARD_SKIP_COMPONENTS.contains(&comp) {
+            return true;
+        }
+    }
+    for ig in &cfg.ignore {
+        let ig = ig.trim_end_matches('/');
+        if rel == ig || rel.starts_with(&format!("{ig}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
+    let mut d = Discovered {
+        rust: Vec::new(),
+        docs: Vec::new(),
+        manifests: Vec::new(),
+        skipped: BTreeMap::new(),
+    };
+    let walker = ignore::WalkBuilder::new(root).standard_filters(true).build();
+    let mut paths: Vec<String> = Vec::new();
+    for entry in walker {
+        let entry = entry.map_err(|e| format!("walk {}: {e}", root.display()))?;
+        let ft = match entry.file_type() {
+            Some(ft) => ft,
+            None => continue,
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = entry.into_path();
+        let rel = crate::model::path_to_string(p.strip_prefix(root).unwrap_or(&p));
+        paths.push(rel);
+    }
+    paths.sort();
+    for rel in paths {
+        if is_ignored(&rel, cfg) {
+            continue;
+        }
+        let path = Path::new(&rel);
+        let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+        match ext.as_deref() {
+            Some("rs") if config::supports(cfg, "rust") => d.rust.push(rel),
+            Some("md") => d.docs.push(rel),
+            _ if path.file_name().map(|n| n.to_string_lossy() == "Cargo.toml").unwrap_or(false) => {
+                d.manifests.push(rel)
+            }
+            other => {
+                let key = other.unwrap_or("(none)").to_string();
+                *d.skipped.entry(key).or_default() += 1;
+            }
+        }
+    }
+    Ok(d)
+}
+
+pub fn detect_languages(root: &Path) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let walker = ignore::WalkBuilder::new(root).standard_filters(true).build();
+    for entry in walker.flatten() {
+        let ft = match entry.file_type() {
+            Some(ft) => ft,
+            None => continue,
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = entry.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string());
+        let ext = p.extension().map(|e| e.to_string_lossy().to_string());
+        let lang = match (ext.as_deref(), name.as_deref()) {
+            (Some("rs"), _) | (_, Some("Cargo.toml")) => Some("rust"),
+            (Some("go"), _) | (_, Some("go.mod")) => Some("go"),
+            (Some("ts"), _) | (Some("tsx"), _) | (Some("svelte"), _) | (_, Some("package.json")) => {
+                Some("typescript")
+            }
+            _ => None,
+        };
+        if let Some(l) = lang {
+            if !found.iter().any(|f| f == l) {
+                found.push(l.to_string());
+            }
+        }
+    }
+    let order = ["rust", "go", "typescript"];
+    found.sort_by_key(|l| order.iter().position(|o| o == l).unwrap_or(99));
+    found
+}

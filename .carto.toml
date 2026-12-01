@@ -1,0 +1,7 @@
+[repo]
+name = "cartograph"
+
+# v0.1 indexes rust only; go/typescript land in v0.2.
+languages = ["rust"]
+
+ignore = ["dist", "coverage"]

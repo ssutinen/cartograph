@@ -1,1 +1,108 @@
 # cartograph
+
+Cartograph indexes a codebase **once** into a queryable JSON graph (`graph.json`), then serves that graph to humans (an interactive HTML bundle, v0.3) and to agents/scripts (`carto query`). The thesis: the codebase gets a DOM, and humans and agents both get to browse it.
+
+Three layers, strictly one-directional: tree-sitter + manifest parsers → `graph.json` (interchange format) → thin consumers (`carto html`, `carto query`). Everything below the JSON is replaceable without touching anything above it.
+
+## Status
+
+v0.1 — CLI skeleton, tree-sitter for Rust, `graph.json` schema, query verbs, validate. Go/TS/Svelte parsers and the HTML bundle land in v0.2/v0.3 (see the spec roadmap).
+
+## Install / build
+
+```sh
+cargo build --release   # binary: target/release/carto
+```
+
+## Quickstart
+
+```sh
+carto init                          # write .carto.toml (languages, ignores, deployables, contracts, generated)
+carto index                         # parse tree -> .carto/graph.json (+ .carto/sources/ text cache)
+carto query search cap_abi          # JSONL answers on stdout, pipeable with jq
+carto query impact package:cap-abi --json
+carto validate                      # graph invariants
+carto html                          # v0.3: single-file HTML bundle (not yet implemented)
+carto version
+```
+
+`carto index` is deterministic: same tree + same HEAD → byte-identical `graph.json` (covered by a golden snapshot test).
+
+## Query verbs
+
+```
+carto query node <id>                                  # metadata + summary
+carto query deps <id> [--in|--out|--both] [--type imports,calls] [--depth N]
+carto query search <term> [--kind symbol|file|package] [--limit N]
+carto query impact <id> [--type ...] [--direction in|out|both]
+carto query cycles [--min N] [--file]
+carto query hotspots [--top N]                         # complexity x churn
+carto query trace <a> <b>
+carto query subgraph <id>                              # used-subgraph + dead weight
+```
+
+All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result, `2` error.
+
+Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbol:crates/cap-abi/src/lib.rs::parse_document`, `package:cap-abi`, `contract:cap-abi`, `deployable:server`, `generated:assemblies`, `doc:docs/architecture/bus.md`.
+
+## The graph (`graph.json`)
+
+Single versioned JSON document (`formatVersion: 1`).
+
+- **Nodes**: `repo`, `workspace`, `package`, `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`.
+- **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts`, `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
+- **Metadata**: language, LOC, byte span, signature, symbol kind, per-file churn (commits + last-touch from git log), cyclomatic complexity, declared vs. actual package deps with the delta flagged as `drift`, precomputed per-package summaries, and package/file cycle reports.
+- `contains` is a forest rooted at the repo; packages ship pre-collapsed, and queries on a collapsed node answer at aggregate level.
+
+## Configuration (`.carto.toml`)
+
+Repo-specific node kinds stay out of the core:
+
+```toml
+[repo]
+name = "wasm-transit"
+languages = ["rust"]            # v0.1 indexes rust; go/typescript in v0.2
+ignore = ["target", "web/pkg"]
+
+[[contracts]]
+name = "cap-abi"
+path = "crates/cap-abi"
+
+[[deployables]]
+name = "server"
+path = "server"
+hosts = ["contract:cap-abi"]
+
+[[generated]]
+path = "assemblies"
+recipe = "just:caps"
+```
+
+## Pilot: CTRAN-Sutinen/wasm-transit
+
+v0.1 numbers on the pilot (316 Rust files, 48 crates, release build, laptop-class sandbox):
+
+- `carto index`: ~6 s (budget: < 30 s for a 400-file repo), byte-identical across runs
+- `carto query impact ...`: ~60 ms (budget: < 300 ms)
+- `carto validate`: all invariants pass; package graph is acyclic, 13 file-level import cycles reported honestly
+- drift visible as data, e.g. `package:cap-network` declares `fixtures` and `transit-date` but does not import them
+
+## Development
+
+```sh
+cargo test          # fixture-repo integration tests: determinism, golden snapshot, all verbs, validate, exit codes
+```
+
+Self-host check: `cargo run --release -- index --root . --out .carto && cargo run --release -- validate --graph .carto/graph.json` indexes this repo and validates its own graph.
+
+## Roadmap
+
+| Version | Scope | Status |
+|---|---|---|
+| v0.1 | CLI skeleton, tree-sitter Rust, `graph.json`, query verbs, validate | **this** |
+| v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | next |
+| v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | |
+| v0.4 | Impact mode, saved views, subgraph/dead-weight UI | |
+| v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
+| v2 | History mode, diff-based impact, MCP server over the query core | |
+| v3 | Incremental indexing, Mermaid/dot export, agent-facing AGENTS.md generation | |
