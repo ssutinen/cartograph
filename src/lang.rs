@@ -347,16 +347,29 @@ pub fn emit_calls(
                 .strip_prefix("Test")
                 .map(|x| x.to_string())
                 .unwrap_or_else(|| s.name.clone());
-            if let Some(targets) = fns_by_name.get(&base) {
-                for t in targets {
-                    g.add_edge(
-                        &format!("test:{f}::{}", s.qual),
-                        t,
-                        EDGE_TESTS,
-                        CONF_INFERRED,
-                        Some("name-match"),
-                    );
+            let mut targets: Vec<String> = fns_by_name.get(&base).cloned().unwrap_or_default();
+            if targets.is_empty() {
+                let base_lc = base.to_lowercase();
+                let mut best: Option<(&String, &Vec<String>)> = None;
+                for (name, ids) in &fns_by_name {
+                    if name.len() >= 3 && base_lc.starts_with(&name.to_lowercase()) {
+                        if best.map(|(n, _)| name.len() > n.len()).unwrap_or(true) {
+                            best = Some((name, ids));
+                        }
+                    }
                 }
+                if let Some((_, ids)) = best {
+                    targets.extend(ids.clone());
+                }
+            }
+            for t in targets {
+                g.add_edge(
+                    &format!("test:{f}::{}", s.qual),
+                    &t,
+                    EDGE_TESTS,
+                    CONF_INFERRED,
+                    Some("name-match"),
+                );
             }
         }
     }

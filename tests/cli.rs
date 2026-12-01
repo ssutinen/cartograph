@@ -720,7 +720,7 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     .unwrap();
     fs::write(
         dir.join("mux_test.go"),
-        "package mux\n\nfunc TestServeHTTP() {\n\t(&Mux{}).ServeHTTP()\n}\n",
+        "package mux\n\nfunc TestServeHTTP() {\n\t(&Mux{}).ServeHTTP()\n}\n\nfunc TestServeHTTPWithArgs() {\n\t(&Mux{}).ServeHTTP()\n}\n",
     )
     .unwrap();
     git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
@@ -761,4 +761,9 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     assert_eq!(o.status.code(), Some(0), "coverage: {}", String::from_utf8_lossy(&o.stderr));
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     assert!(v["count"].as_u64().unwrap() >= 1, "TestServeHTTP covers ServeHTTP: {v}");
+    let covered: Vec<&str> = v["tests"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert!(
+        covered.contains(&"test:mux_test.go::TestServeHTTPWithArgs"),
+        "suffixed test TestServeHTTPWithArgs must link via prefix match: {covered:?}"
+    );
 }
