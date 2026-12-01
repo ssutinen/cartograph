@@ -1,5 +1,6 @@
 use tree_sitter::{Node, Parser};
 
+#[derive(Clone)]
 pub struct ParsedFile {
     pub path: String,
     pub loc: u64,
@@ -11,6 +12,7 @@ pub struct ParsedFile {
     pub calls: Vec<CallSite>,
 }
 
+#[derive(Clone)]
 pub struct Symbol {
     pub qual: String,
     pub name: String,
@@ -24,6 +26,7 @@ pub struct Symbol {
     pub parent: String,
 }
 
+#[derive(Clone)]
 pub struct ModuleDecl {
     pub qual: String,
     pub name: String,
@@ -33,11 +36,14 @@ pub struct ModuleDecl {
     pub loc: u64,
 }
 
+#[derive(Clone)]
 pub struct UsePath {
     pub segments: Vec<String>,
     pub wildcard: bool,
+    pub raw: String,
 }
 
+#[derive(Clone)]
 pub struct CallSite {
     pub caller: String,
     pub callee: String,
@@ -191,8 +197,9 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
             all.extend(collect_path(node, src));
             if !all.is_empty() {
                 out.push(UsePath {
-                    segments: all,
+                    segments: all.clone(),
                     wildcard: false,
+                    raw: all.join("::"),
                 });
             }
         }
@@ -222,8 +229,9 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
             }
             if !all.is_empty() {
                 out.push(UsePath {
-                    segments: all,
+                    segments: all.clone(),
                     wildcard: true,
+                    raw: all.join("::"),
                 });
             }
         }

@@ -29,7 +29,7 @@ fn fixture_dir(tag: &str) -> PathBuf {
         ),
         (
             ".carto.toml",
-            "[repo]\nname = \"fixture\"\nlanguages = [\"rust\"]\nignore = [\"target\"]\n\n[[contracts]]\nname = \"alpha-abi\"\npath = \"crates/alpha\"\n\n[[deployables]]\nname = \"ui\"\npath = \"web\"\nhosts = [\"contract:alpha-abi\"]\n\n[[generated]]\npath = \"assemblies\"\nrecipe = \"just:caps\"\n",
+            "[repo]\nname = \"fixture\"\nlanguages = [\"rust\", \"go\", \"typescript\"]\nignore = [\"target\"]\n\n[[contracts]]\nname = \"alpha-abi\"\npath = \"crates/alpha\"\nimplemented_by = [\"cap-*\"]\n\n[[deployables]]\nname = \"ui\"\npath = \"web\"\nhosts = [\"contract:alpha-abi\"]\n\n[[deployables]]\nname = \"server\"\npath = \"server\"\nhosts = [\"contract:alpha-abi\"]\n\n[[generated]]\npath = \"assemblies\"\nrecipe = \"just:caps\"\naliases = [\"caps/\"]\n",
         ),
         ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
         (
@@ -58,6 +58,15 @@ fn fixture_dir(tag: &str) -> PathBuf {
         ),
         ("web/index.html", "<html></html>\n"),
         ("assemblies/.gitkeep", ""),
+        ("crates/cap-alpha/Cargo.toml", "[package]\nname = \"cap-alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("crates/cap-alpha/src/lib.rs", "pub fn abi() -> u32 {\n    1\n}\n"),
+        ("server/go.mod", "module example.com/fixture/server\n\ngo 1.27\n\nrequire (\n\tgithub.com/tetratelabs/wazero v1.12.0\n\texample.com/fixture/server/util v0.0.0\n)\n"),
+        ("server/capabilities.json", "[\"alpha\"]\n"),
+        ("server/main.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/fixture/server/util\"\n)\n\ntype Server struct{ Name string }\n\nfunc main() {\n\tfmt.Println(util.Do())\n}\n\nfunc (s *Server) Run() {\n\tutil.Do()\n}\n"),
+        ("server/util/util.go", "package util\n\nfunc Do() int {\n\treturn 1\n}\n"),
+        ("web/package.json", "{\"name\": \"fixture-web\", \"private\": true, \"dependencies\": {\"maplibre-gl\": \"^6.0.0\"}}\n"),
+        ("web/src/app.ts", "import { helper } from \"./util\";\n\nexport function main() {\n  helper();\n  fetch(\"caps/manifest.json\");\n}\n"),
+        ("web/src/util.ts", "export function helper() {\n  return 1;\n}\n"),
     ];
     for (path, content) in files {
         let p = dir.join(path);
@@ -269,7 +278,7 @@ fn query_verbs_answer() {
     let o = query(&graph, &["stats", "--json"]);
     assert_eq!(o.status.code(), Some(0));
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert!(v["byKind"]["package"].as_u64().unwrap() == 2);
+    assert!(v["byKind"]["package"].as_u64().unwrap() == 6);
     assert!(v["byEdge"]["calls:inferred"].as_u64().unwrap() >= 1, "cross-file calls counted: {v}");
 
     index(&dir, ".carto-b");
@@ -284,6 +293,39 @@ fn query_verbs_answer() {
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     let changed: Vec<&str> = v["changedNodes"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert!(changed.contains(&"file:crates/alpha/src/util.rs"), "util.rs change detected: {changed:?}");
+
+    let o = query(&graph, &["list", "--kind", "package", "--limit", "100"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    for want in ["package:server", "package:server/util", "package:fixture-web", "package:cap-alpha"] {
+        assert!(text.contains(want), "missing {want} in package list: {text}");
+    }
+
+    let o = query(&graph, &["node", "file:server/main.go", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["language"], "go");
+
+    let o = query(&graph, &["deps", "package:server", "--out", "--type", "imports"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("package:server/util"), "go pkg imports");
+
+    let o = query(&graph, &["deps", "symbol:server/main.go::main", "--out", "--type", "calls", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["edges"].as_array().unwrap().iter().any(|e| e["to"] == "symbol:server/util/util.go::Do"), "go cross-package call: {:?}", v["edges"]);
+
+    let o = query(&graph, &["deps", "file:web/src/app.ts", "--out", "--type", "imports"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("file:web/src/util.ts"), "ts import resolution");
+
+    let o = query(&graph, &["deps", "symbol:web/src/app.ts::main", "--out", "--type", "calls"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("symbol:web/src/util.ts::helper"), "ts cross-file call");
+
+    let o = query(&graph, &["deps", "deployable:server", "--out", "--type", "hosts"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("contract:alpha-abi") && text.contains("package:cap-alpha"), "hosts edges (config + capabilities.json): {text}");
+
+    let o = query(&graph, &["deps", "package:cap-alpha", "--out", "--type", "implements"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("contract:alpha-abi"), "implements edge from config glob");
+
+    let o = query(&graph, &["deps", "file:web/src/app.ts", "--out", "--type", "loads"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("generated:assemblies"), "loads edge via alias mention");
 }
 
 #[test]

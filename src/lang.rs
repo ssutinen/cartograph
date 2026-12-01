@@ -1,0 +1,304 @@
+use crate::goparse;
+use crate::model::*;
+use crate::rustparse::{self, ParsedFile};
+use crate::tsparse;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+pub fn parse_all(
+    root: &Path,
+    go: &[String],
+    ts: &[String],
+) -> Result<(BTreeMap<String, ParsedFile>, BTreeMap<String, String>), String> {
+    let mut parsed: BTreeMap<String, ParsedFile> = BTreeMap::new();
+    let mut lang_of: BTreeMap<String, String> = BTreeMap::new();
+    for f in go {
+        let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
+        parsed.insert(f.clone(), goparse::parse_go(f, &src));
+        lang_of.insert(f.clone(), "go".to_string());
+    }
+    for f in ts {
+        let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
+        let (content, lang) = if f.ends_with(".svelte") {
+            (tsparse::extract_svelte_scripts(&src), "svelte".to_string())
+        } else {
+            (src.clone(), "typescript".to_string())
+        };
+        let tsx = f.ends_with(".tsx") || f.ends_with(".svelte");
+        parsed.insert(f.clone(), tsparse::parse_ts(f, &content, tsx));
+        lang_of.insert(f.clone(), lang);
+    }
+    Ok((parsed, lang_of))
+}
+
+pub fn add_file_nodes(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    lang_of: &BTreeMap<String, String>,
+    file_pkg: &HashMap<String, String>,
+    churn: &HashMap<String, (u64, Option<String>)>,
+    repo_id: &str,
+) {
+    for (f, pf) in parsed {
+        let id = format!("file:{f}");
+        let mut n = Node::new(&id, KIND_FILE);
+        n.label = Some(f.clone());
+        n.path = Some(f.clone());
+        n.language = lang_of.get(f).cloned();
+        n.loc = Some(pf.loc);
+        n.span = Some((pf.span.0 as u64, pf.span.1 as u64));
+        n.complexity = Some(pf.complexity);
+        n.churn = churn.get(f).map(|(c, d)| Churn { commits: *c, last_touch: d.clone() });
+        let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
+        n.package = pkg.clone();
+        g.add_node(n);
+        let parent = pkg.unwrap_or_else(|| repo_id.to_string());
+        g.add_edge(&parent, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+    }
+    for (f, pf) in parsed {
+        let file_id = format!("file:{f}");
+        let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
+        for s in &pf.symbols {
+            let sid = format!("symbol:{f}::{}", s.qual);
+            let mut n = Node::new(&sid, KIND_SYMBOL);
+            n.label = Some(s.name.clone());
+            n.path = Some(f.clone());
+            n.language = lang_of.get(f).cloned();
+            n.loc = Some(s.loc);
+            n.span = Some((s.span.0 as u64, s.span.1 as u64));
+            n.signature = Some(s.signature.clone());
+            n.symbol_kind = Some(s.kind.clone());
+            n.complexity = Some(s.complexity);
+            n.churn = churn.get(f).map(|(c, d)| Churn { commits: *c, last_touch: d.clone() });
+            n.package = pkg.clone();
+            g.add_node(n);
+            let parent = if s.parent.is_empty() || !g.nodes.contains_key(&format!("symbol:{f}::{}", s.parent)) {
+                file_id.clone()
+            } else {
+                format!("symbol:{f}::{}", s.parent)
+            };
+            g.add_edge(&parent, &sid, EDGE_CONTAINS, CONF_CERTAIN, None);
+        }
+    }
+}
+
+pub fn resolve_uses(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+    go_modules: &[crate::manifest::GoModule],
+    ts_files: &HashSet<String>,
+    file_imports: &mut HashMap<String, Vec<String>>,
+    pkg_actual: &mut HashMap<String, std::collections::BTreeSet<String>>,
+    externals: &mut HashMap<String, std::collections::BTreeSet<String>>,
+) {
+    for (f, pf) in parsed {
+        let pkg = file_pkg.get(f).cloned().unwrap_or_default();
+        for u in &pf.uses {
+            let raw = &u.raw;
+            let lang_is_go = f.ends_with(".go");
+            if lang_is_go {
+                let gm = go_modules
+                    .iter()
+                    .find(|m| raw == &m.module || raw.starts_with(&format!("{}/", m.module)));
+                match gm {
+                    Some(gm) => {
+                        let sub = raw.strip_prefix(&gm.module).unwrap_or("").trim_start_matches('/');
+                        let target_dir = if sub.is_empty() { gm.dir.clone() } else { normalize_rel(&format!("{}/{sub}", gm.dir)) };
+                        let tid = if target_dir == gm.dir { format!("package:{}", gm.dir) } else { format!("package:{target_dir}") };
+                        if tid != pkg && !pkg.is_empty() {
+                            g.add_edge(&pkg, &tid, EDGE_IMPORTS, CONF_CERTAIN, None);
+                            pkg_actual.entry(pkg.clone()).or_default().insert(tid.clone());
+                        }
+                        g.add_edge(&format!("file:{f}"), &tid, EDGE_IMPORTS, CONF_CERTAIN, None);
+                        for tf in go_files_in_package(g, &tid) {
+                            file_imports.entry(f.clone()).or_default().push(tf);
+                        }
+                    }
+                    None => {
+                        if !pkg.is_empty() {
+                            externals.entry(pkg.clone()).or_default().insert(raw.clone());
+                        }
+                    }
+                }
+            } else {
+                if raw.starts_with("./") || raw.starts_with("../") {
+                    if let Some(target) = resolve_ts_import(f, raw, ts_files) {
+                        if target != *f {
+                            g.add_edge(&format!("file:{f}"), &format!("file:{target}"), EDGE_IMPORTS, CONF_CERTAIN, None);
+                            file_imports.entry(f.clone()).or_default().push(target);
+                        }
+                    }
+                } else {
+                    let root_seg = raw.split('/').next().unwrap_or("").to_string();
+                    if !root_seg.is_empty() && !root_seg.starts_with('@') || raw.starts_with('@') {
+                        if !pkg.is_empty() {
+                            externals.entry(pkg.clone()).or_default().insert(root_seg.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn go_files_in_package(g: &Graph, pkg_id: &str) -> Vec<String> {
+    g.nodes
+        .values()
+        .filter(|n| n.kind == KIND_FILE && n.package.as_deref() == Some(pkg_id) && n.path.as_deref().map(|p| p.ends_with(".go")).unwrap_or(false))
+        .filter_map(|n| n.path.clone())
+        .collect()
+}
+
+pub fn resolve_ts_import(from_file: &str, raw: &str, ts_files: &HashSet<String>) -> Option<String> {
+    let dir = Path::new(from_file).parent().map(path_to_string).unwrap_or_default();
+    let base = if dir.is_empty() { normalize_rel(raw) } else { normalize_rel(&format!("{dir}/{raw}")) };
+    let stem = base.trim_end_matches(".js").trim_end_matches(".mjs").trim_end_matches(".ts").trim_end_matches(".tsx");
+    let mut candidates = vec![format!("{base}.ts"), format!("{base}.svelte"), format!("{base}.js"), format!("{base}.tsx"), format!("{stem}.ts"), format!("{stem}.svelte"), format!("{base}/index.ts"), format!("{base}/index.svelte")];
+    candidates.push(base.clone());
+    for c in candidates {
+        if ts_files.contains(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn emit_calls(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    all_parsed: &BTreeMap<String, ParsedFile>,
+    file_imports: &HashMap<String, Vec<String>>,
+) {
+    for (f, pf) in parsed {
+        let mut by_name: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        for s in &pf.symbols {
+            if s.kind == "fn" {
+                by_name.entry(s.name.clone()).or_default().push((format!("symbol:{f}::{}", s.qual), s.in_impl));
+            }
+        }
+        for call in &pf.calls {
+            let caller_id = format!("symbol:{f}::{}", call.caller);
+            if !g.nodes.contains_key(&caller_id) {
+                continue;
+            }
+            let empty: Vec<(String, bool)> = Vec::new();
+            let candidates = by_name.get(&call.callee).unwrap_or(&empty);
+            let filtered: Vec<&String> = if call.method {
+                candidates.iter().filter(|(_, m)| *m).map(|(id, _)| id).collect()
+            } else {
+                candidates.iter().map(|(id, _)| id).collect()
+            };
+            match filtered.len() {
+                0 => {
+                    let no_imports: Vec<String> = Vec::new();
+                    let imports = file_imports.get(f).unwrap_or(&no_imports);
+                    let mut cands: Vec<String> = Vec::new();
+                    for tf in imports {
+                        if let Some(tpf) = all_parsed.get(tf) {
+                            for s2 in &tpf.symbols {
+                                if s2.kind == "fn" && s2.name == call.callee {
+                                    let id = format!("symbol:{tf}::{}", s2.qual);
+                                    if !cands.contains(&id) {
+                                        cands.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for c in cands {
+                        g.add_edge(&caller_id, &c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                    }
+                }
+                1 if !call.method => {
+                    g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
+                }
+                _ => {
+                    let reason = if call.method { "method-name-match" } else { "name-match-ambiguous" };
+                    for c in filtered {
+                        g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn glob_match(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    fn rec(p: &[char], n: &[char]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=n.len()).any(|i| rec(&p[1..], &n[i..])),
+            '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
+            c => !n.is_empty() && n[0] == c && rec(&p[1..], &n[1..]),
+        }
+    }
+    rec(&p, &n)
+}
+
+pub fn add_config_edges(
+    g: &mut Graph,
+    root: &Path,
+    contracts: &[crate::config::ContractCfg],
+    deployables: &[crate::config::DeployableCfg],
+    generated: &[crate::config::GeneratedCfg],
+    ts_files: &[String],
+) -> Result<(), String> {
+    for c in contracts {
+        let cid = format!("contract:{}", c.name);
+        for pat in &c.implemented_by {
+            let pkg_ids: Vec<String> = g
+                .nodes
+                .values()
+                .filter(|n| n.kind == KIND_PACKAGE)
+                .map(|n| n.id.clone())
+                .collect();
+            for id in pkg_ids {
+                let short = id.trim_start_matches("package:").trim_start_matches("npm:");
+                if glob_match(pat, short) {
+                    g.add_edge(&id, &cid, EDGE_IMPLEMENTS, CONF_CERTAIN, None);
+                }
+            }
+        }
+    }
+    for d in deployables {
+        let did = format!("deployable:{}", d.name);
+        if let Some(p) = &d.path {
+            let caps_file = root.join(p).join("capabilities.json");
+            if caps_file.exists() {
+                if let Ok(text) = std::fs::read_to_string(&caps_file) {
+                    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&text) {
+                        for item in items.iter().filter_map(|i| i.as_str()) {
+                            let target = format!("package:cap-{item}");
+                            if g.nodes.contains_key(&target) {
+                                g.add_edge(&did, &target, EDGE_HOSTS, CONF_CERTAIN, Some("capabilities.json"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for gen in generated {
+        let gid = format!("generated:{}", gen.path);
+        for alias in &gen.aliases {
+            for f in ts_files {
+                let text = std::fs::read_to_string(root.join(f)).unwrap_or_default();
+                if text.contains(alias.as_str()) {
+                    g.add_edge(&format!("file:{f}"), &gid, EDGE_LOADS, CONF_INFERRED, Some("path-mention"));
+                }
+            }
+        }
+    }
+    let _ = json!({});
+    Ok(())
+}
+
+pub fn rust_parse(path: &str, src: &[u8]) -> ParsedFile {
+    rustparse::parse_file(path, src)
+}

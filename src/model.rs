@@ -24,6 +24,8 @@ pub const EDGE_TESTS: &str = "tests";
 pub const EDGE_REFERENCES: &str = "references";
 pub const EDGE_GENERATED_BY: &str = "generated_by";
 pub const EDGE_HOSTS: &str = "hosts";
+pub const EDGE_IMPLEMENTS: &str = "implements";
+pub const EDGE_LOADS: &str = "loads";
 
 pub const CONF_CERTAIN: &str = "certain";
 pub const CONF_INFERRED: &str = "inferred";
