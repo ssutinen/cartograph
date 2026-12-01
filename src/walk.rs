@@ -4,8 +4,12 @@ use std::path::Path;
 
 pub struct Discovered {
     pub rust: Vec<String>,
+    pub go: Vec<String>,
+    pub ts: Vec<String>,
     pub docs: Vec<String>,
     pub manifests: Vec<String>,
+    pub go_mods: Vec<String>,
+    pub npm: Vec<String>,
     pub skipped: BTreeMap<String, u64>,
 }
 
@@ -29,8 +33,12 @@ fn is_ignored(rel: &str, cfg: &CartoConfig) -> bool {
 pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
     let mut d = Discovered {
         rust: Vec::new(),
+        go: Vec::new(),
+        ts: Vec::new(),
         docs: Vec::new(),
         manifests: Vec::new(),
+        go_mods: Vec::new(),
+        npm: Vec::new(),
         skipped: BTreeMap::new(),
     };
     let walker = ignore::WalkBuilder::new(root).standard_filters(true).build();
@@ -55,12 +63,19 @@ pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
         }
         let path = Path::new(&rel);
         let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+        let fname = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         match ext.as_deref() {
             Some("rs") if config::supports(cfg, "rust") => d.rust.push(rel),
-            Some("md") => d.docs.push(rel),
-            _ if path.file_name().map(|n| n.to_string_lossy() == "Cargo.toml").unwrap_or(false) => {
-                d.manifests.push(rel)
+            Some("go") if config::supports(cfg, "go") => d.go.push(rel),
+            Some("ts") | Some("tsx") | Some("js") | Some("mjs") | Some("svelte")
+                if config::supports(cfg, "typescript") =>
+            {
+                d.ts.push(rel)
             }
+            Some("md") => d.docs.push(rel),
+            _ if fname == "Cargo.toml" => d.manifests.push(rel),
+            _ if fname == "go.mod" => d.go_mods.push(rel),
+            _ if fname == "package.json" => d.npm.push(rel),
             other => {
                 let key = other.unwrap_or("(none)").to_string();
                 *d.skipped.entry(key).or_default() += 1;

@@ -1,0 +1,442 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const GENERATOR_NAME: &str = "carto";
+
+pub const KIND_REPO: &str = "repo";
+pub const KIND_WORKSPACE: &str = "workspace";
+pub const KIND_PACKAGE: &str = "package";
+pub const KIND_MODULE: &str = "module";
+pub const KIND_FILE: &str = "file";
+pub const KIND_SYMBOL: &str = "symbol";
+pub const KIND_DOC: &str = "doc";
+pub const KIND_TEST: &str = "test";
+pub const KIND_DEPLOYABLE: &str = "deployable";
+pub const KIND_CONTRACT: &str = "contract";
+pub const KIND_GENERATED: &str = "generated";
+pub const KIND_RECIPE: &str = "recipe";
+
+pub const EDGE_CONTAINS: &str = "contains";
+pub const EDGE_IMPORTS: &str = "imports";
+pub const EDGE_CALLS: &str = "calls";
+pub const EDGE_TESTS: &str = "tests";
+pub const EDGE_REFERENCES: &str = "references";
+pub const EDGE_GENERATED_BY: &str = "generated_by";
+pub const EDGE_HOSTS: &str = "hosts";
+
+pub const CONF_CERTAIN: &str = "certain";
+pub const CONF_INFERRED: &str = "inferred";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Graph {
+    pub format_version: u32,
+    pub generator: Generator,
+    pub repo: RepoInfo,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub cycles: CycleReport,
+    #[serde(default)]
+    pub summaries: BTreeMap<String, PackageSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Generator {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepoInfo {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CycleReport {
+    #[serde(default)]
+    pub package: Vec<Vec<String>>,
+    #[serde(default)]
+    pub file: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    #[serde(rename = "kind")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loc: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub churn: Option<Churn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_deps: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_deps: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<NodeSummary>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Node {
+    pub fn new(id: &str, kind: &str) -> Self {
+        Node {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            label: None,
+            path: None,
+            language: None,
+            loc: None,
+            span: None,
+            signature: None,
+            symbol_kind: None,
+            churn: None,
+            complexity: None,
+            package: None,
+            declared_deps: None,
+            dev_dependencies: None,
+            build_dependencies: None,
+            actual_deps: None,
+            drift: None,
+            summary: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Churn {
+    pub commits: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_touch: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeSummary {
+    pub children: usize,
+    pub fan_in: usize,
+    pub fan_out: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackageSummary {
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub fan_in: Vec<(String, usize)>,
+    pub fan_out: Vec<(String, usize)>,
+    pub churn_commits: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_touch: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub confidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Graph {
+    pub fn new(repo: RepoInfo, version: &str) -> Self {
+        Graph {
+            format_version: FORMAT_VERSION,
+            generator: Generator {
+                name: GENERATOR_NAME.to_string(),
+                version: version.to_string(),
+            },
+            repo,
+            nodes: BTreeMap::new(),
+            edges: Vec::new(),
+            cycles: CycleReport::default(),
+            summaries: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_node(&mut self, node: Node) {
+        self.nodes.insert(node.id.clone(), node);
+    }
+
+    pub fn add_edge(&mut self, from: &str, to: &str, kind: &str, confidence: &str, reason: Option<&str>) {
+        if from == to {
+            return;
+        }
+        self.edges.push(Edge {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: kind.to_string(),
+            confidence: confidence.to_string(),
+            reason: reason.map(|s| s.to_string()),
+        });
+    }
+
+    pub fn finalize_edges(&mut self) {
+        self.edges
+            .sort_by(|a, b| (&a.from, &a.kind, &a.to).cmp(&(&b.from, &b.kind, &b.to)));
+        self.edges.dedup();
+    }
+
+    pub fn contains_parent(&self, id: &str) -> Option<String> {
+        self.edges
+            .iter()
+            .find(|e| e.kind == EDGE_CONTAINS && e.to == id)
+            .map(|e| e.from.clone())
+    }
+
+    pub fn contains_children(&self, id: &str) -> Vec<String> {
+        self.edges
+            .iter()
+            .filter(|e| e.kind == EDGE_CONTAINS && e.from == id)
+            .map(|e| e.to.clone())
+            .collect()
+    }
+
+    pub fn edges_of(&self, id: &str, dir: &str, types: &[String]) -> Vec<&Edge> {
+        self.edges
+            .iter()
+            .filter(|e| {
+                (types.is_empty() || types.iter().any(|t| t == &e.kind))
+                    && match dir {
+                        "in" => e.to == id,
+                        "out" => e.from == id,
+                        _ => e.from == id || e.to == id,
+                    }
+            })
+            .collect()
+    }
+
+    pub fn fan(&self, id: &str, dir: &str) -> usize {
+        self.edges
+            .iter()
+            .filter(|e| match dir {
+                "in" => e.to == id,
+                _ => e.from == id,
+            })
+            .count()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("graph serializes")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("invalid graph json: {e}"))
+    }
+
+    pub fn adjacency(&self, kind: &str, ids: &[String]) -> HashMap<String, Vec<String>> {
+        let set: HashSet<&String> = ids.iter().collect();
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        for e in &self.edges {
+            if e.kind == kind && set.contains(&e.from) && set.contains(&e.to) {
+                adj.entry(e.from.clone()).or_default().push(e.to.clone());
+            }
+        }
+        for v in adj.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        adj
+    }
+
+    pub fn compute_summaries(&mut self) {
+        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for n in self.nodes.values() {
+            if let Some(p) = &n.package {
+                members.entry(p.clone()).or_default().push(n.id.clone());
+            }
+        }
+        for n in self.nodes.values_mut() {
+            let children = self
+                .edges
+                .iter()
+                .filter(|e| e.kind == EDGE_CONTAINS && e.from == n.id)
+                .count();
+            let fan_in = self.edges.iter().filter(|e| e.to == n.id).count();
+            let fan_out = self.edges.iter().filter(|e| e.from == n.id).count();
+            n.summary = Some(NodeSummary {
+                children,
+                fan_in,
+                fan_out,
+            });
+        }
+        for (pkg, mem) in &members {
+            let mem_set: HashSet<&String> = mem.iter().collect();
+            let edge_count = self
+                .edges
+                .iter()
+                .filter(|e| mem_set.contains(&e.from) && mem_set.contains(&e.to))
+                .count();
+            let mut fan_in: BTreeMap<String, usize> = BTreeMap::new();
+            let mut fan_out: BTreeMap<String, usize> = BTreeMap::new();
+            for e in &self.edges {
+                if mem_set.contains(&e.to) {
+                    *fan_in.entry(e.to.clone()).or_default() += 1;
+                }
+                if mem_set.contains(&e.from) {
+                    *fan_out.entry(e.from.clone()).or_default() += 1;
+                }
+            }
+            let top = |m: BTreeMap<String, usize>| -> Vec<(String, usize)> {
+                let mut v: Vec<(String, usize)> = m.into_iter().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                v.truncate(10);
+                v
+            };
+            let mut churn_commits = 0u64;
+            let mut last_touch: Option<String> = None;
+            for id in mem {
+                if let Some(n) = self.nodes.get(id) {
+                    if let Some(c) = &n.churn {
+                        churn_commits += c.commits;
+                        if c.last_touch > last_touch {
+                            last_touch = c.last_touch.clone();
+                        }
+                    }
+                }
+            }
+            self.summaries.insert(
+                pkg.clone(),
+                PackageSummary {
+                    node_count: mem.len(),
+                    edge_count,
+                    fan_in: top(fan_in),
+                    fan_out: top(fan_out),
+                    churn_commits,
+                    last_touch,
+                },
+            );
+        }
+    }
+}
+
+pub fn tarjan_scc(ids: &[String], adj: &HashMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    struct T {
+        index: HashMap<String, u64>,
+        low: HashMap<String, u64>,
+        on_stack: HashSet<String>,
+        stack: Vec<String>,
+        counter: u64,
+        sccs: Vec<Vec<String>>,
+    }
+    impl T {
+        fn visit(&mut self, v: &str, adj: &HashMap<String, Vec<String>>) {
+            self.index.insert(v.to_string(), self.counter);
+            self.low.insert(v.to_string(), self.counter);
+            self.counter += 1;
+            self.stack.push(v.to_string());
+            self.on_stack.insert(v.to_string());
+            if let Some(neighbors) = adj.get(v) {
+                for w in neighbors {
+                    if !self.index.contains_key(w) {
+                        self.visit(w, adj);
+                        let wl = self.low[w];
+                        let vl = self.low[v];
+                        self.low.insert(v.to_string(), vl.min(wl));
+                    } else if self.on_stack.contains(w) {
+                        let wi = self.index[w];
+                        let vl = self.low[v];
+                        self.low.insert(v.to_string(), vl.min(wi));
+                    }
+                }
+            }
+            if self.low[v] == self.index[v] {
+                let mut scc = Vec::new();
+                loop {
+                    let w = self.stack.pop().expect("stack non-empty");
+                    self.on_stack.remove(&w);
+                    scc.push(w.clone());
+                    if w == v {
+                        break;
+                    }
+                }
+                scc.sort();
+                let self_loop = adj
+                    .get(v)
+                    .map(|ns| ns.contains(&v.to_string()))
+                    .unwrap_or(false);
+                if scc.len() > 1 || self_loop {
+                    self.sccs.push(scc);
+                }
+            }
+        }
+    }
+    let mut t = T {
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        counter: 0,
+        sccs: Vec::new(),
+    };
+    for id in ids {
+        if !t.index.contains_key(id) {
+            t.visit(id, adj);
+        }
+    }
+    t.sccs.sort();
+    t.sccs
+}
+
+pub fn normalize_rel(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+pub fn path_to_string(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+pub fn sorted_set(v: &mut Vec<String>) {
+    v.sort();
+    v.dedup();
+}
+
+pub fn bset(v: Vec<String>) -> BTreeSet<String> {
+    v.into_iter().collect()
+}

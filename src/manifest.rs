@@ -7,6 +7,8 @@ pub struct Package {
     pub name: String,
     pub dir: String,
     pub declared: Vec<String>,
+    pub dev_declared: Vec<String>,
+    pub build_declared: Vec<String>,
 }
 
 pub struct Workspace {
@@ -15,18 +17,32 @@ pub struct Workspace {
     pub members: Vec<String>,
 }
 
+pub struct GoModule {
+    pub id: String,
+    pub dir: String,
+    pub module: String,
+    pub requires: Vec<String>,
+}
+
 pub struct Manifests {
     pub workspaces: Vec<Workspace>,
     pub packages: Vec<Package>,
+    pub go_modules: Vec<GoModule>,
+    pub go_packages: Vec<Package>,
+    pub npm_packages: Vec<Package>,
+    pub npm_workspace_dirs: Vec<String>,
 }
 
 struct RawPackage {
     name: String,
     dir: String,
     raw_deps: Vec<(String, Option<String>, bool)>,
+    raw_dev: Vec<(String, Option<String>, bool)>,
+    raw_build: Vec<(String, Option<String>, bool)>,
 }
 
-pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String> {
+pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, String> {
+    let manifest_paths = &disc.manifests;
     let mut raw_pkgs: Vec<RawPackage> = Vec::new();
     let mut raw_ws: Vec<(String, Vec<String>)> = Vec::new();
     let mut ws_deps: HashMap<String, Option<String>> = HashMap::new();
@@ -67,7 +83,14 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 .ok_or_else(|| format!("{rel}: [package] without name"))?
                 .to_string();
             let mut raw_deps = Vec::new();
+            let mut raw_dev = Vec::new();
+            let mut raw_build = Vec::new();
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let sink = match section {
+                    "dev-dependencies" => &mut raw_dev,
+                    "build-dependencies" => &mut raw_build,
+                    _ => &mut raw_deps,
+                };
                 if let Some(deps) = v.get(section).and_then(|d| d.as_table()) {
                     for (name, spec) in deps {
                         let (path, workspace) = match spec {
@@ -80,7 +103,7 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                             ),
                             _ => (None, false),
                         };
-                        raw_deps.push((name.clone(), path, workspace));
+                        sink.push((name.clone(), path, workspace));
                     }
                 }
             }
@@ -88,6 +111,8 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 name,
                 dir: dir.clone(),
                 raw_deps,
+                raw_dev,
+                raw_build,
             });
         }
     }
@@ -97,10 +122,14 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
         .map(|p| (p.dir.clone(), p.name.clone()))
         .collect();
 
-    let mut packages = Vec::new();
-    for rp in &raw_pkgs {
+    fn resolve_deps(
+        raw: &[(String, Option<String>, bool)],
+        rp_name: &str,
+        dir_to_name: &BTreeMap<String, String>,
+        ws_deps: &HashMap<String, Option<String>>,
+    ) -> Vec<String> {
         let mut declared = Vec::new();
-        for (name, path, workspace) in &rp.raw_deps {
+        for (name, path, workspace) in raw {
             let resolved = if let Some(p) = path {
                 dir_to_name.get(p).cloned()
             } else if *workspace {
@@ -109,16 +138,26 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 None
             };
             match resolved {
-                Some(dep_name) if dep_name != rp.name => declared.push(format!("package:{dep_name}")),
+                Some(dep_name) if dep_name != rp_name => declared.push(format!("package:{dep_name}")),
                 _ => declared.push(format!("external:{name}")),
             }
         }
         sorted_set(&mut declared);
+        declared
+    }
+
+    let mut packages = Vec::new();
+    for rp in &raw_pkgs {
+        let declared = resolve_deps(&rp.raw_deps, &rp.name, &dir_to_name, &ws_deps);
+        let dev_declared = resolve_deps(&rp.raw_dev, &rp.name, &dir_to_name, &ws_deps);
+        let build_declared = resolve_deps(&rp.raw_build, &rp.name, &dir_to_name, &ws_deps);
         packages.push(Package {
             id: format!("package:{}", rp.name),
             name: rp.name.clone(),
             dir: rp.dir.clone(),
             declared,
+            dev_declared,
+            build_declared,
         });
     }
 
@@ -144,7 +183,110 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
     workspaces.sort_by(|a, b| a.id.cmp(&b.id));
     packages.sort_by(|a, b| a.id.cmp(&b.id));
 
-    Ok(Manifests { workspaces, packages })
+    let mut go_modules: Vec<GoModule> = Vec::new();
+    let mut go_packages: Vec<Package> = Vec::new();
+    let mut go_pkg_dirs: BTreeMap<String, String> = BTreeMap::new();
+    for gm in &disc.go_mods {
+        let text = std::fs::read_to_string(root.join(gm)).map_err(|e| format!("read {gm}: {e}"))?;
+        let module = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("module "))
+            .map(|m| m.trim().to_string())
+            .unwrap_or_default();
+        let mut requires = Vec::new();
+        let mut in_req = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("require (") { in_req = true; continue; }
+            if in_req && t == ")" { in_req = false; continue; }
+            if in_req || t.starts_with("require ") {
+                let spec = t.trim_start_matches("require ").trim();
+                if let Some(path) = spec.split_whitespace().next() {
+                    if !path.starts_with("//") {
+                        requires.push(path.to_string());
+                    }
+                }
+            }
+        }
+        let dir = normalize_rel(Path::new(gm).parent().map(crate::model::path_to_string).unwrap_or_else(|| ".".to_string()).as_str());
+        let id = format!("workspace:go:{dir}");
+        go_modules.push(GoModule { id, dir: dir.clone(), module: module.clone(), requires });
+        for f in &disc.go {
+            let fdir = normalize_rel(Path::new(f).parent().map(crate::model::path_to_string).unwrap_or_else(|| ".".to_string()).as_str());
+            if fdir == dir || fdir.starts_with(&format!("{dir}/")) {
+                let pkg_id = if fdir == dir || fdir == "." { format!("package:{dir}") } else { format!("package:{fdir}") };
+                go_pkg_dirs.entry(pkg_id).or_insert(fdir);
+            }
+        }
+    }
+    for (pkg_id, fdir) in &go_pkg_dirs {
+        let gm = go_modules.iter().find(|m| fdir == &m.dir || fdir.starts_with(&format!("{}/", m.dir))).or_else(|| go_modules.first());
+        let mut declared = Vec::new();
+        if let Some(gm) = gm {
+            for req in &gm.requires {
+                if let Some(sub) = req.strip_prefix(&format!("{}/", gm.module)) {
+                    let target_dir = if sub.is_empty() { gm.dir.clone() } else { normalize_rel(&format!("{}/{sub}", gm.dir)) };
+                    let tid = if target_dir == gm.dir { format!("package:{}", gm.dir) } else { format!("package:{target_dir}") };
+                    declared.push(tid);
+                } else {
+                    declared.push(format!("external:{req}"));
+                }
+            }
+        }
+        sorted_set(&mut declared);
+        go_packages.push(Package {
+            id: pkg_id.clone(),
+            name: pkg_id.clone(),
+            dir: fdir.clone(),
+            declared,
+            dev_declared: Vec::new(),
+            build_declared: Vec::new(),
+        });
+    }
+    go_packages.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut npm_packages: Vec<Package> = Vec::new();
+    let mut npm_workspace_dirs: Vec<String> = Vec::new();
+    for pj in &disc.npm {
+        let text = std::fs::read_to_string(root.join(pj)).map_err(|e| format!("read {pj}: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("parse {pj}: {e}"))?;
+        let dir = normalize_rel(Path::new(pj).parent().map(crate::model::path_to_string).unwrap_or_else(|| ".".to_string()).as_str());
+        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(&dir).to_string();
+        let mut declared = Vec::new();
+        for section in ["dependencies", "devDependencies"] {
+            if let Some(deps) = v.get(section).and_then(|d| d.as_object()) {
+                for (k, _) in deps {
+                    declared.push(format!("external:{k}"));
+                }
+            }
+        }
+        sorted_set(&mut declared);
+        let mut id = format!("package:{name}");
+        if packages.iter().any(|p| p.id == id) || go_packages.iter().any(|p| p.id == id) {
+            id = format!("package:npm:{name}");
+        }
+        npm_packages.push(Package {
+            id,
+            name,
+            dir: dir.clone(),
+            declared,
+            dev_declared: Vec::new(),
+            build_declared: Vec::new(),
+        });
+        if v.get("workspaces").is_some() {
+            npm_workspace_dirs.push(dir);
+        }
+    }
+    npm_packages.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(Manifests {
+        workspaces,
+        packages,
+        go_modules,
+        go_packages,
+        npm_packages,
+        npm_workspace_dirs,
+    })
 }
 
 fn glob_match(pat: &str, name: &str) -> bool {

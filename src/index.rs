@@ -28,7 +28,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     let git = churn::git_info(&root);
     let churn = churn::churn_map(&root);
     let disc = walk::discover(&root, &cfg)?;
-    let manifests = manifest::parse(&root, &disc.manifests)?;
+    let manifests = manifest::parse(&root, &disc)?;
 
     let repo_name = cfg
         .repo
@@ -68,6 +68,12 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.label = Some(p.name.clone());
         n.path = Some(p.dir.clone());
         n.declared_deps = Some(p.declared.clone());
+        if !p.dev_declared.is_empty() {
+            n.dev_dependencies = Some(p.dev_declared.clone());
+        }
+        if !p.build_declared.is_empty() {
+            n.build_dependencies = Some(p.build_declared.clone());
+        }
         g.add_node(n);
         let parent = pkg_workspace
             .get(&p.id)
@@ -76,10 +82,56 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         g.add_edge(&parent, &p.id, EDGE_CONTAINS, CONF_CERTAIN, None);
         pkg_dirs.push((p.dir.clone(), p.id.clone()));
     }
+    for gm in &manifests.go_modules {
+        let mut n = Node::new(&gm.id, KIND_WORKSPACE);
+        n.label = Some(format!("go module {}", gm.module));
+        n.path = Some(gm.dir.clone());
+        g.add_node(n);
+        g.add_edge(&repo_id, &gm.id, EDGE_CONTAINS, CONF_CERTAIN, None);
+    }
+    for dir in &manifests.npm_workspace_dirs {
+        let wid = format!("workspace:npm:{dir}");
+        let mut n = Node::new(&wid, KIND_WORKSPACE);
+        n.label = Some(format!("npm workspace {dir}"));
+        n.path = Some(dir.clone());
+        g.add_node(n);
+        g.add_edge(&repo_id, &wid, EDGE_CONTAINS, CONF_CERTAIN, None);
+    }
+    let all_packages: Vec<&manifest::Package> = manifests
+        .packages
+        .iter()
+        .chain(manifests.go_packages.iter())
+        .chain(manifests.npm_packages.iter())
+        .collect();
+    for p in &all_packages {
+        if p.id.starts_with("package:") && g.nodes.contains_key(&p.id) {
+            continue;
+        }
+        let mut n = Node::new(&p.id, KIND_PACKAGE);
+        n.label = Some(p.name.clone());
+        n.path = Some(p.dir.clone());
+        n.declared_deps = Some(p.declared.clone());
+        if !p.dev_declared.is_empty() {
+            n.dev_dependencies = Some(p.dev_declared.clone());
+        }
+        if !p.build_declared.is_empty() {
+            n.build_dependencies = Some(p.build_declared.clone());
+        }
+        g.add_node(n);
+        let parent = if p.id.starts_with("package:") && manifests.go_packages.iter().any(|g2| g2.id == p.id) {
+            manifests.go_modules.iter().find(|m| p.dir == m.dir || p.dir.starts_with(&format!("{}/", m.dir))).map(|m| m.id.clone()).unwrap_or_else(|| repo_id.clone())
+        } else if manifests.npm_packages.iter().any(|n2| n2.id == p.id) {
+            manifests.npm_workspace_dirs.iter().find(|d| p.dir == **d || p.dir.starts_with(&format!("{d}/"))).map(|d| format!("workspace:npm:{d}")).unwrap_or_else(|| repo_id.clone())
+        } else {
+            pkg_workspace.get(&p.id).cloned().unwrap_or_else(|| repo_id.clone())
+        };
+        g.add_edge(&parent, &p.id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        pkg_dirs.push((p.dir.clone(), p.id.clone()));
+    }
     pkg_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut file_pkg: HashMap<String, String> = HashMap::new();
-    for f in &disc.rust {
+    for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()) {
         let pkg = pkg_dirs
             .iter()
             .find(|(dir, _)| *dir == "." || f.starts_with(&format!("{dir}/")))
@@ -91,6 +143,20 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     for f in &disc.rust {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
         parsed.insert(f.clone(), rustparse::parse_file(f, &src));
+    }
+    let (parsed_lang, lang_of) = crate::lang::parse_all(&root, &disc.go, &disc.ts)?;
+    let mut all_parsed: BTreeMap<String, ParsedFile> = parsed.clone();
+    for (k, v) in &parsed_lang {
+        all_parsed.insert(k.clone(), ParsedFile {
+            path: v.path.clone(),
+            loc: v.loc,
+            span: v.span,
+            complexity: v.complexity,
+            symbols: v.symbols.clone(),
+            modules: Vec::new(),
+            uses: v.uses.clone(),
+            calls: v.calls.clone(),
+        });
     }
 
     let all_rust: HashSet<String> = disc.rust.iter().cloned().collect();
@@ -192,6 +258,8 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             .unwrap_or_else(|| repo_id.clone());
         g.add_edge(&parent, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
+
+    crate::lang::add_file_nodes(&mut g, &parsed_lang, &lang_of, &file_pkg, &churn, &repo_id);
 
     for (f, pf) in &parsed {
         let file_id = format!("file:{f}");
@@ -306,7 +374,9 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         g.add_edge(&id, &rid, EDGE_GENERATED_BY, CONF_CERTAIN, None);
         attach_contains(&mut g, &id, &gen.path);
     }
+    crate::lang::add_config_edges(&mut g, &root, &cfg.contracts, &cfg.deployables, &cfg.generated, &disc.ts)?;
 
+    let mut file_imports: HashMap<String, Vec<String>> = HashMap::new();
     let mut pkg_actual: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut file_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut pkg_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -352,6 +422,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if let Some(tp) = crate_to_pkg.get(&root_seg).or_else(|| {
@@ -370,6 +441,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if !pkg.is_empty()
@@ -386,6 +458,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if pf.symbols.iter().any(|s| s.name == root_seg) {
@@ -403,6 +476,22 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                 }
             }
         }
+    }
+
+    {
+        let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let ts_set: HashSet<String> = disc.ts.iter().cloned().collect();
+        crate::lang::resolve_uses(&mut g, &parsed_lang, &file_pkg, &manifests.go_modules, &ts_set, &mut file_imports, &mut pkg_actual, &mut externals_lang);
+        for (pkg, exts) in externals_lang {
+            if let Some(n) = g.nodes.get_mut(&pkg) {
+                let mut cur: Vec<String> = n.extra.get("external_deps").and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())).unwrap_or_default();
+                cur.extend(exts);
+                cur.sort();
+                cur.dedup();
+                n.extra.insert("external_deps".to_string(), json!(cur));
+            }
+        }
+        crate::lang::emit_calls(&mut g, &parsed_lang, &all_parsed, &file_imports);
     }
 
     for (f, pf) in &parsed {
@@ -435,7 +524,39 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                 candidates.iter().map(|(id, _)| id).collect()
             };
             match filtered.len() {
-                0 => {}
+                0 => {
+                    let no_imports: Vec<String> = Vec::new();
+                    let imports = file_imports.get(f).unwrap_or(&no_imports);
+                    let mut cands: Vec<String> = Vec::new();
+                    for tf in imports {
+                        if let Some(tpf) = parsed.get(tf) {
+                            for s2 in &tpf.symbols {
+                                if s2.kind == "fn"
+                                    && s2.name == call.callee
+                                    && (!call.method || s2.in_impl)
+                                {
+                                    let id = if s2.is_test {
+                                        format!("test:{tf}::{}", s2.qual)
+                                    } else {
+                                        format!("symbol:{tf}::{}", s2.qual)
+                                    };
+                                    if !cands.contains(&id) {
+                                        cands.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for c in cands {
+                        g.add_edge(
+                            &caller_id,
+                            &c,
+                            EDGE_CALLS,
+                            CONF_INFERRED,
+                            Some("imported-name-match"),
+                        );
+                    }
+                }
                 1 if !call.method => {
                     g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
                 }
@@ -532,7 +653,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         }
     }
 
-    for p in &manifests.packages {
+    for p in manifests.packages.iter().chain(manifests.go_packages.iter()).chain(manifests.npm_packages.iter()) {
         let actual: Vec<String> = pkg_actual
             .get(&p.id)
             .map(|s| s.iter().cloned().collect())
@@ -575,10 +696,10 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         }
     }
 
-    let pkg_ids: Vec<String> = manifests.packages.iter().map(|p| p.id.clone()).collect();
+    let pkg_ids: Vec<String> = manifests.packages.iter().chain(manifests.go_packages.iter()).chain(manifests.npm_packages.iter()).map(|p| p.id.clone()).collect();
     let pkg_adj = g.adjacency(EDGE_IMPORTS, &pkg_ids);
     g.cycles.package = tarjan_scc(&pkg_ids, &pkg_adj);
-    let file_ids: Vec<String> = disc.rust.iter().map(|f| format!("file:{f}")).collect();
+    let file_ids: Vec<String> = disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).map(|f| format!("file:{f}")).collect();
     let file_adj = g.adjacency(EDGE_IMPORTS, &file_ids);
     g.cycles.file = tarjan_scc(&file_ids, &file_adj);
 
@@ -589,7 +710,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     let graph_path = out_dir.join("graph.json");
     std::fs::write(&graph_path, g.to_json()).map_err(|e| format!("write graph: {e}"))?;
     let sources_dir = out_dir.join("sources");
-    for f in disc.rust.iter().chain(disc.docs.iter()) {
+    for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).chain(disc.docs.iter()) {
         let dest = sources_dir.join(f);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create sources dir: {e}"))?;

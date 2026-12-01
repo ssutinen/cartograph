@@ -12,9 +12,9 @@ pub struct CartoConfig {
     #[serde(default)]
     pub ignore: Vec<String>,
     #[serde(default)]
-    pub deployables: Vec<NamedNode>,
+    pub deployables: Vec<DeployableCfg>,
     #[serde(default)]
-    pub contracts: Vec<NamedNode>,
+    pub contracts: Vec<ContractCfg>,
     #[serde(default)]
     pub generated: Vec<GeneratedCfg>,
 }
@@ -26,7 +26,7 @@ pub struct RepoCfg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NamedNode {
+pub struct DeployableCfg {
     pub name: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -35,9 +35,20 @@ pub struct NamedNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractCfg {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub implemented_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedCfg {
     pub path: String,
     pub recipe: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 pub fn supports(cfg: &CartoConfig, language: &str) -> bool {

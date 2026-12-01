@@ -6,7 +6,7 @@ Three layers, strictly one-directional: tree-sitter + manifest parsers → `grap
 
 ## Status
 
-v0.1 — CLI skeleton, tree-sitter for Rust, `graph.json` schema, query verbs, validate — plus a first cut of the v0.3 HTML bundle (`carto html`). Go/TS/Svelte parsers land in v0.2.
+v0.2 — Rust + Go + TypeScript/Svelte tree-sitter indexing, Cargo/go.mod/package.json manifests, churn, all query verbs, validate, and a first cut of the v0.3 HTML bundle (`carto html`).
 
 ## Install / build
 
@@ -42,7 +42,15 @@ carto query cycles [--min N] [--file]
 carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b>
 carto query subgraph <id>                              # used-subgraph + dead weight
+carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
+carto query stats                                      # one-glance graph overview
+carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges
 ```
+
+Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` and
+`[build-dependencies]` are stored separately (`dev_dependencies` / `build_dependencies`)
+and never counted as drift. `calls` edges are certain within a file; cross-file calls
+resolved through imports are inferred (`reason: "imported-name-match"`).
 
 All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result, `2` error.
 
@@ -52,8 +60,8 @@ Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbo
 
 Single versioned JSON document (`formatVersion: 1`).
 
-- **Nodes**: `repo`, `workspace`, `package`, `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`.
-- **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts`, `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
+- **Nodes**: `repo`, `workspace` (cargo/go/npm), `package` (crate / go package / npm package), `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`.
+- **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts` (config + `capabilities.json`), `implements` (contract `implemented_by` globs), `loads` (generated `aliases` mentioned in sources), `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
 - **Metadata**: language, LOC, byte span, signature, symbol kind, per-file churn (commits + last-touch from git log), cyclomatic complexity, declared vs. actual package deps with the delta flagged as `drift`, precomputed per-package summaries, and package/file cycle reports.
 - `contains` is a forest rooted at the repo; packages ship pre-collapsed, and queries on a collapsed node answer at aggregate level.
 
@@ -70,6 +78,7 @@ ignore = ["target", "web/pkg"]
 [[contracts]]
 name = "cap-abi"
 path = "crates/cap-abi"
+implemented_by = ["cap-*"]      # package-name globs -> implements edges
 
 [[deployables]]
 name = "server"
@@ -79,6 +88,7 @@ hosts = ["contract:cap-abi"]
 [[generated]]
 path = "assemblies"
 recipe = "just:caps"
+aliases = ["caps/"]             # source mentions of these strings -> loads edges
 ```
 
 ## Pilot: CTRAN-Sutinen/wasm-transit
@@ -103,7 +113,7 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 | Version | Scope | Status |
 |---|---|---|
 | v0.1 | CLI skeleton, tree-sitter Rust, `graph.json`, query verbs, validate | **this** |
-| v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | next |
+| v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | **this** |
 | v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | first cut shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links; semantic zoom/Sugiyama next) |
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |

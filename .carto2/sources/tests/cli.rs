@@ -1,0 +1,320 @@
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn carto() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_carto"))
+}
+
+fn run(cmd: &mut Command) -> Output {
+    let out = cmd.output().expect("spawn carto");
+    out
+}
+
+fn stdout_json(out: &Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or("");
+    serde_json::from_str(first).expect("stdout is json")
+}
+
+fn fixture_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-{}-{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (
+            ".gitignore",
+            "/.carto\ntarget/\n",
+        ),
+        (
+            ".carto.toml",
+            "[repo]\nname = \"fixture\"\nlanguages = [\"rust\"]\nignore = [\"target\"]\n\n[[contracts]]\nname = \"alpha-abi\"\npath = \"crates/alpha\"\n\n[[deployables]]\nname = \"ui\"\npath = \"web\"\nhosts = [\"contract:alpha-abi\"]\n\n[[generated]]\npath = \"assemblies\"\nrecipe = \"just:caps\"\n",
+        ),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        (
+            "crates/alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbeta = { path = \"../beta\" }\n",
+        ),
+        (
+            "crates/alpha/src/lib.rs",
+            "//! Alpha library.\nmod util;\nuse beta::go;\nuse util::helper;\n\npub fn run() -> u32 {\n    helper() + go()\n}\n\n#[test]\nfn test_run() {\n    assert_eq!(run(), 3);\n}\n",
+        ),
+        (
+            "crates/alpha/src/util.rs",
+            "pub fn helper() -> u32 {\n    1\n}\n",
+        ),
+        (
+            "crates/beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+        ),
+        (
+            "crates/beta/src/lib.rs",
+            "use alpha::run;\n\npub fn go() -> u32 {\n    run()\n}\n",
+        ),
+        (
+            "docs/notes.md",
+            "# Notes\n\nSee crates/alpha/src/lib.rs for the entry point. The helper function and run are linked here.\n",
+        ),
+        ("web/index.html", "<html></html>\n"),
+        ("assemblies/.gitkeep", ""),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    fs::write(
+        dir.join("crates/alpha/src/util.rs"),
+        "pub fn helper() -> u32 {\n    1 + 1\n}\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"], "2026-02-02T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "touch util"], "2026-02-02T00:00:00+00:00");
+    dir
+}
+
+fn git(dir: &Path, args: &[&str], date: &str) -> Output {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "carto test")
+        .env("GIT_AUTHOR_EMAIL", "carto@test")
+        .env("GIT_COMMITTER_NAME", "carto test")
+        .env("GIT_COMMITTER_EMAIL", "carto@test")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("TZ", "UTC")
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+fn index(dir: &Path, out: &str) -> Output {
+    let mut cmd = carto();
+    let out_abs = dir.join(out);
+    cmd.args(["index", "--root", dir.to_str().unwrap(), "--out", out_abs.to_str().unwrap()]);
+    let o = run(&mut cmd);
+    assert!(o.status.success(), "index failed: {}", String::from_utf8_lossy(&o.stderr));
+    o
+}
+
+fn query(dir_graph: &Path, args: &[&str]) -> Output {
+    let mut cmd = carto();
+    cmd.arg("query").arg("--graph").arg(dir_graph.join("graph.json"));
+    cmd.args(args);
+    run(&mut cmd)
+}
+
+#[test]
+fn init_writes_config_with_detected_languages() {
+    let dir = std::env::temp_dir().join(format!("carto-init-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "fn main() {}\n").unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let mut cmd = carto();
+    cmd.args(["init", "--root", dir.to_str().unwrap()]);
+    let o = run(&mut cmd);
+    assert!(o.status.success(), "init failed: {}", String::from_utf8_lossy(&o.stderr));
+    let text = fs::read_to_string(dir.join(".carto.toml")).unwrap();
+    assert!(text.contains("languages = [\"rust\"]"), "config: {text}");
+    let mut cmd = carto();
+    cmd.args(["init", "--root", dir.to_str().unwrap()]);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(2), "second init without --force must fail");
+}
+
+#[test]
+fn index_is_deterministic_and_validates() {
+    let dir = fixture_dir("det");
+    let o1 = index(&dir, ".carto");
+    let g1 = stdout_json(&o1);
+    assert_eq!(g1["repo"], "repo:fixture");
+    assert!(g1["nodes"].as_u64().unwrap() > 10);
+    assert!(g1["edges"].as_u64().unwrap() > 10);
+    let bytes1 = fs::read(dir.join(".carto/graph.json")).unwrap();
+    index(&dir, ".carto-b");
+    let bytes2 = fs::read(dir.join(".carto-b/graph.json")).unwrap();
+    assert_eq!(bytes1, bytes2, "same tree + HEAD must give byte-identical graph.json");
+    assert!(dir.join(".carto/sources/crates/alpha/src/lib.rs").exists());
+
+    let mut cmd = carto();
+    cmd.args(["validate", "--graph"]).arg(dir.join(".carto/graph.json"));
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "validate: {}", String::from_utf8_lossy(&o.stdout));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(report["ok"], true);
+    for c in report["checks"].as_array().unwrap() {
+        assert_eq!(c["ok"], true, "check {} failed: {:?}", c["name"], c["violations"]);
+    }
+}
+
+#[test]
+fn query_verbs_answer() {
+    let dir = fixture_dir("verbs");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["node", "file:crates/alpha/src/lib.rs", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["kind"], "file");
+    assert_eq!(v["language"], "rust");
+    let children = v["children"].as_array().unwrap().clone();
+    assert!(children.iter().any(|c| c.as_str().unwrap().starts_with("symbol:crates/alpha/src/lib.rs::run")));
+    assert!(children.iter().any(|c| c.as_str().unwrap().starts_with("module:")));
+    assert!(children.iter().any(|c| c.as_str().unwrap().starts_with("test:")));
+
+    let o = query(&graph, &["deps", "package:alpha", "--type", "imports", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let edges = v["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e["from"] == "package:alpha" && e["to"] == "package:beta" && e["type"] == "imports"));
+
+    let o = query(&graph, &["node", "package:alpha", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["declared_deps"][0], "package:beta");
+    assert_eq!(v["actual_deps"][0], "package:beta");
+
+    let o = query(&graph, &["impact", "package:beta", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let set: Vec<&str> = v["set"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(set.contains(&"package:alpha"), "impact(beta) must include alpha: {set:?}");
+
+    let o = query(&graph, &["impact", "contract:alpha-abi", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let set: Vec<&str> = v["set"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(set.contains(&"deployable:ui"), "impact(contract) must include the host: {set:?}");
+
+    let o = query(&graph, &["cycles", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let cycles = v["cycles"].as_array().unwrap();
+    assert!(cycles.iter().any(|c| {
+        let nodes: Vec<&str> = c.as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        nodes.contains(&"package:alpha") && nodes.contains(&"package:beta")
+    }), "package cycle alpha<->beta expected: {cycles:?}");
+
+    let o = query(&graph, &["cycles", "--file", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["cycles"].as_array().unwrap().iter().map(|c| c.as_array().unwrap().len()).sum::<usize>() >= 2);
+
+    let o = query(&graph, &["hotspots", "--top", "5", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let top = v["hotspots"].as_array().unwrap();
+    assert!(top.iter().any(|h| h["id"] == "file:crates/alpha/src/util.rs" && h["commits"] == 2),
+        "util.rs touched twice must be a hotspot: {top:?}");
+
+    let o = query(&graph, &["search", "helper"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("symbol:crates/alpha/src/util.rs::helper"), "search: {text}");
+
+    let o = query(&graph, &["search", "helper", "--kind", "symbol"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = query(&graph, &["search", "helper", "--kind", "package"]);
+    assert_eq!(o.status.code(), Some(1), "no package matches -> exit 1");
+
+    let o = query(&graph, &["trace", "file:crates/alpha/src/lib.rs", "file:crates/beta/src/lib.rs", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(!v["paths"].as_array().unwrap().is_empty());
+
+    let o = query(&graph, &["subgraph", "deployable:ui", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let used: Vec<&str> = v["used"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(used.contains(&"contract:alpha-abi"));
+    assert!(!v["dead_weight"].as_array().unwrap().is_empty());
+
+    let o = query(&graph, &["node", "package:nope"]);
+    assert_eq!(o.status.code(), Some(2), "unknown node -> exit 2");
+
+    let o = query(&graph, &["deps", "doc:docs/notes.md"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("\"references\""), "doc references edges: {text}");
+}
+
+#[test]
+fn golden_snapshot_matches() {
+    let dir = fixture_dir("golden");
+    index(&dir, ".carto");
+    let produced = fs::read(dir.join(".carto/graph.json")).unwrap();
+    let golden_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/fixture.graph.json");
+    if std::env::var("CARTO_UPDATE_GOLDEN").is_ok() {
+        fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
+        fs::write(&golden_path, &produced).unwrap();
+        return;
+    }
+    let golden = fs::read(&golden_path).expect("golden snapshot missing; run with CARTO_UPDATE_GOLDEN=1");
+    assert_eq!(produced, golden, "graph.json drifted from golden snapshot");
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let table: Vec<u8> = (0..=255u8).map(|b| {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 255,
+        }
+    }).collect();
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut nbits = 0;
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        let v = table[c as usize];
+        if v == 255 { continue; }
+        buf = (buf << 6) | v as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((buf >> nbits) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn html_writes_self_contained_bundle() {
+    let dir = fixture_dir("html");
+    index(&dir, ".carto");
+    let out = dir.join("dist/index.html");
+    let mut cmd = carto();
+    cmd.args(["html", "--graph"])
+        .arg(dir.join(".carto/graph.json"))
+        .arg("--out")
+        .arg(&out);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "html failed: {}", String::from_utf8_lossy(&o.stderr));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(report["bytes"].as_u64().unwrap() < 15 * 1024 * 1024);
+    assert!(report["sourcesInlined"].as_u64().unwrap() > 0);
+    let html = fs::read_to_string(&out).unwrap();
+    assert!(html.contains("window.__CARTO_PAYLOAD__"));
+    let payload = html.split("window.__CARTO_PAYLOAD__ = ").nth(1).unwrap();
+    let payload = payload.split(";</script>").next().unwrap();
+    let payload: Value = serde_json::from_str(payload).unwrap();
+    let gz = base64_decode(payload["graphGz"].as_str().unwrap());
+    let mut dec = flate2::read::GzDecoder::new(&gz[..]);
+    let mut graph_text = String::new();
+    use std::io::Read;
+    dec.read_to_string(&mut graph_text).unwrap();
+    assert!(graph_text.contains("repo:fixture"), "graph payload embedded");
+    assert!(!html.contains("https://"), "no external https refs");
+    assert!(!html.contains("http://"), "no external http refs");
+    assert!(!html.contains("<script src"), "no external scripts");
+    assert!(!html.contains("<link "), "no external stylesheets");
+}

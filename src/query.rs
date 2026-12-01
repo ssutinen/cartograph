@@ -1,6 +1,6 @@
 use crate::model::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub enum Verb {
     Node { id: String },
@@ -11,6 +11,8 @@ pub enum Verb {
     Hotspots { top: usize },
     Trace { a: String, b: String, max_paths: usize },
     Subgraph { id: String },
+    List { kind: Option<String>, package: Option<String>, limit: usize },
+    Stats,
 }
 
 pub struct Resp {
@@ -37,7 +39,136 @@ pub fn execute(graph: &Graph, verb: &Verb) -> Result<Resp, String> {
         Verb::Hotspots { top } => hotspots(graph, *top),
         Verb::Trace { a, b, max_paths } => trace(graph, a, b, *max_paths),
         Verb::Subgraph { id } => subgraph(graph, id),
+        Verb::List { kind, package, limit } => list(graph, kind.as_deref(), package.as_deref(), *limit),
+        Verb::Stats => stats(graph),
     }
+}
+
+fn list(graph: &Graph, kind: Option<&str>, package: Option<&str>, limit: usize) -> Result<Resp, String> {
+    let mut items: Vec<Value> = Vec::new();
+    for (id, n) in &graph.nodes {
+        if let Some(k) = kind {
+            if n.kind != k {
+                continue;
+            }
+        }
+        if let Some(p) = package {
+            if n.package.as_deref() != Some(p) && id != p {
+                continue;
+            }
+        }
+        items.push(json!({"id": id, "kind": n.kind, "label": n.label, "path": n.path}));
+    }
+    let total = items.len();
+    items.truncate(limit);
+    let doc = json!({"kind": kind, "package": package, "total": total, "count": items.len(), "items": items});
+    Ok(Resp {
+        items: items.clone(),
+        doc: Some(doc),
+    })
+}
+
+fn stats(graph: &Graph) -> Result<Resp, String> {
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for n in graph.nodes.values() {
+        *by_kind.entry(n.kind.clone()).or_default() += 1;
+    }
+    let mut by_edge: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &graph.edges {
+        *by_edge.entry(format!("{}:{}", e.kind, e.confidence)).or_default() += 1;
+    }
+    let mut fan_in: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fan_out: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &graph.edges {
+        if e.kind == EDGE_IMPORTS && e.from.starts_with("package:") && e.to.starts_with("package:") {
+            *fan_in.entry(e.to.clone()).or_default() += 1;
+            *fan_out.entry(e.from.clone()).or_default() += 1;
+        }
+    }
+    let top = |m: BTreeMap<String, usize>| -> Vec<(String, usize)> {
+        let mut v: Vec<(String, usize)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(10);
+        v
+    };
+    let mut drift_entries = 0usize;
+    let mut drift_pkgs = 0usize;
+    for n in graph.nodes.values() {
+        if let Some(d) = &n.drift {
+            if !d.is_empty() {
+                drift_pkgs += 1;
+                drift_entries += d.len();
+            }
+        }
+    }
+    let hot = hotspots(graph, 10)?;
+    let doc = json!({
+        "repo": graph.repo,
+        "formatVersion": graph.format_version,
+        "nodes": graph.nodes.len(),
+        "edges": graph.edges.len(),
+        "byKind": by_kind,
+        "byEdge": by_edge,
+        "cycles": {"package": graph.cycles.package.len(), "file": graph.cycles.file.len()},
+        "drift": {"packagesWithDrift": drift_pkgs, "entries": drift_entries},
+        "packageFanIn": top(fan_in),
+        "packageFanOut": top(fan_out),
+        "hotspotsTop10": hot.items,
+    });
+    Ok(Resp::one(doc))
+}
+
+pub fn diff(a: &Graph, b: &Graph) -> Result<Resp, String> {
+    let added_nodes: Vec<String> = b.nodes.keys().filter(|k| !a.nodes.contains_key(*k)).cloned().collect();
+    let removed_nodes: Vec<String> = a.nodes.keys().filter(|k| !b.nodes.contains_key(*k)).cloned().collect();
+    let mut changed_nodes: Vec<Value> = Vec::new();
+    for (id, nb) in &b.nodes {
+        if let Some(na) = a.nodes.get(id) {
+            let va = serde_json::to_value(na).map_err(|e| e.to_string())?;
+            let vb = serde_json::to_value(nb).map_err(|e| e.to_string())?;
+            if va != vb {
+                let mut fields: Vec<String> = Vec::new();
+                if let (Some(oa), Some(ob)) = (va.as_object(), vb.as_object()) {
+                    let mut keys: BTreeSet<&String> = oa.keys().collect();
+                    keys.extend(ob.keys());
+                    for k in keys {
+                        if oa.get(k) != ob.get(k) {
+                            fields.push(k.clone());
+                        }
+                    }
+                }
+                fields.sort();
+                changed_nodes.push(json!({"id": id, "fields": fields}));
+            }
+        }
+    }
+    let key = |e: &Edge| (e.from.clone(), e.kind.clone(), e.to.clone());
+    let ea: HashSet<_> = a.edges.iter().map(key).collect();
+    let eb: HashSet<_> = b.edges.iter().map(key).collect();
+    let added_edges: Vec<&Edge> = b.edges.iter().filter(|e| !ea.contains(&key(e))).collect();
+    let removed_edges: Vec<&Edge> = a.edges.iter().filter(|e| !eb.contains(&key(e))).collect();
+    let edge_json = |es: Vec<&Edge>| -> Vec<Value> {
+        let mut v: Vec<Value> = es.iter().map(|e| serde_json::to_value(*e).unwrap()).collect();
+        v.sort_by(|x, y| x.to_string().cmp(&y.to_string()));
+        v
+    };
+    let doc = json!({
+        "from": a.repo.id,
+        "to": b.repo.id,
+        "counts": {
+            "addedNodes": added_nodes.len(),
+            "removedNodes": removed_nodes.len(),
+            "changedNodes": changed_nodes.len(),
+            "addedEdges": added_edges.len(),
+            "removedEdges": removed_edges.len(),
+        },
+        "addedNodes": added_nodes,
+        "removedNodes": removed_nodes,
+        "changedNodes": changed_nodes,
+        "addedEdges": edge_json(added_edges),
+        "removedEdges": edge_json(removed_edges),
+    });
+    Ok(Resp::one(doc))
 }
 
 fn require(graph: &Graph, id: &str) -> Result<(), String> {
