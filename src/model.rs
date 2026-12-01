@@ -258,6 +258,143 @@ impl Graph {
         serde_json::from_str(text).map_err(|e| format!("invalid graph json: {e}"))
     }
 
+    pub fn to_db(&self, path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let _ = std::fs::remove_file(path);
+        let mut conn = rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA page_size=4096;
+             PRAGMA journal_mode=DELETE;
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE nodes(
+               id TEXT PRIMARY KEY,
+               kind TEXT NOT NULL,
+               label TEXT,
+               path TEXT,
+               package TEXT,
+               complexity INTEGER,
+               churn TEXT,
+               drift TEXT,
+               doc TEXT NOT NULL
+             );
+             CREATE INDEX idx_nodes_kind ON nodes(kind);
+             CREATE INDEX idx_nodes_package ON nodes(package);
+             CREATE TABLE edges(
+               from_id TEXT NOT NULL,
+               to_id TEXT NOT NULL,
+               type TEXT NOT NULL,
+               confidence TEXT NOT NULL,
+               reason TEXT
+             );
+             CREATE INDEX idx_edges_from ON edges(from_id, type);
+             CREATE INDEX idx_edges_to ON edges(to_id, type);
+             CREATE INDEX idx_edges_type ON edges(type);",
+        )
+        .map_err(|e| format!("create schema: {e}"))?;
+        {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let mut ins_meta = tx.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)").map_err(|e| e.to_string())?;
+            ins_meta
+                .execute(rusqlite::params!["formatVersion", self.format_version.to_string()])
+                .map_err(|e| e.to_string())?;
+            ins_meta
+                .execute(rusqlite::params!["generator", serde_json::to_string(&self.generator).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?;
+            ins_meta
+                .execute(rusqlite::params!["repo", serde_json::to_string(&self.repo).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?;
+            ins_meta
+                .execute(rusqlite::params!["cycles", serde_json::to_string(&self.cycles).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?;
+            ins_meta
+                .execute(rusqlite::params!["summaries", serde_json::to_string(&self.summaries).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?;
+            drop(ins_meta);
+            let mut ins_node = tx
+                .prepare("INSERT INTO nodes(id, kind, label, path, package, complexity, churn, drift, doc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                .map_err(|e| e.to_string())?;
+            for n in self.nodes.values() {
+                let churn = n.churn.as_ref().map(|c| serde_json::to_string(c).unwrap_or_default());
+                let drift = n.drift.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
+                ins_node
+                    .execute(rusqlite::params![
+                        n.id,
+                        n.kind,
+                        n.label,
+                        n.path,
+                        n.package,
+                        n.complexity.map(|c| c as i64),
+                        churn,
+                        drift,
+                        serde_json::to_string(n).map_err(|e| e.to_string())?,
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(ins_node);
+            let mut ins_edge = tx
+                .prepare("INSERT INTO edges(from_id, to_id, type, confidence, reason) VALUES (?1,?2,?3,?4,?5)")
+                .map_err(|e| e.to_string())?;
+            for e in &self.edges {
+                ins_edge
+                    .execute(rusqlite::params![e.from, e.to, e.kind, e.confidence, e.reason])
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(ins_edge);
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        conn.execute_batch("VACUUM;").map_err(|e| format!("vacuum: {e}"))?;
+        Ok(())
+    }
+
+    pub fn from_db(path: &std::path::Path) -> Result<Self, String> {
+        let conn = rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e} (run `carto index` first)", path.display()))?;
+        let get_meta = |key: &str| -> Result<String, String> {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", rusqlite::params![key], |r| r.get(0))
+                .map_err(|e| format!("meta {key}: {e}"))
+        };
+        let format_version: u32 = get_meta("formatVersion")?.parse().map_err(|e| format!("formatVersion: {e}"))?;
+        let generator: Generator = serde_json::from_str(&get_meta("generator")?).map_err(|e| e.to_string())?;
+        let repo: RepoInfo = serde_json::from_str(&get_meta("repo")?).map_err(|e| e.to_string())?;
+        let cycles: CycleReport = serde_json::from_str(&get_meta("cycles")?).map_err(|e| e.to_string())?;
+        let summaries: BTreeMap<String, PackageSummary> = serde_json::from_str(&get_meta("summaries")?).map_err(|e| e.to_string())?;
+        let mut nodes = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT doc FROM nodes ORDER BY id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            for row in rows {
+                let doc = row.map_err(|e| e.to_string())?;
+                let n: Node = serde_json::from_str(&doc).map_err(|e| format!("node doc: {e}"))?;
+                nodes.insert(n.id.clone(), n);
+            }
+        }
+        let mut edges = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT from_id, to_id, type, confidence, reason FROM edges ORDER BY from_id, type, to_id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (from, to, kind, confidence, reason) = row.map_err(|e| e.to_string())?;
+                edges.push(Edge { from, to, kind, confidence, reason });
+            }
+        }
+        Ok(Graph { format_version, generator, repo, nodes, edges, cycles, summaries })
+    }
+
     pub fn adjacency(&self, kind: &str, ids: &[String]) -> HashMap<String, Vec<String>> {
         let set: HashSet<&String> = ids.iter().collect();
         let mut adj: HashMap<String, Vec<String>> = HashMap::new();

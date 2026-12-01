@@ -708,8 +708,8 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     g.compute_summaries();
 
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    let graph_path = out_dir.join("graph.json");
-    std::fs::write(&graph_path, g.to_json()).map_err(|e| format!("write graph: {e}"))?;
+    let graph_path = out_dir.join("graph.db");
+    g.to_db(&graph_path).map_err(|e| format!("write graph: {e}"))?;
     let sources_dir = out_dir.join("sources");
     for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).chain(disc.docs.iter()) {
         let dest = sources_dir.join(f);

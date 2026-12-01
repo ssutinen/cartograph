@@ -1,8 +1,8 @@
 # cartograph
 
-Cartograph indexes a codebase **once** into a queryable JSON graph (`graph.json`), then serves that graph to humans (an interactive HTML bundle, v0.3) and to agents/scripts (`carto query`). The thesis: the codebase gets a DOM, and humans and agents both get to browse it.
+Cartograph indexes a codebase **once** into a queryable SQLite graph (`graph.db`), then serves that graph to humans (an interactive HTML bundle, v0.3) and to agents/scripts (`carto query`). `carto export` writes the canonical JSON form for review/diffs. The thesis: the codebase gets a DOM, and humans and agents both get to browse it.
 
-Three layers, strictly one-directional: tree-sitter + manifest parsers → `graph.json` (interchange format) → thin consumers (`carto html`, `carto query`). Everything below the JSON is replaceable without touching anything above it.
+Three layers, strictly one-directional: tree-sitter + manifest parsers → `graph.db` (SQLite store; `carto export` gives the JSON interchange form) → thin consumers (`carto html`, `carto query`). Everything below the store is replaceable without touching anything above it.
 
 ## Status
 
@@ -18,8 +18,9 @@ cargo build --release   # binary: target/release/carto
 
 ```sh
 carto init                          # write .carto.toml (languages, ignores, deployables, contracts, generated)
-carto index                         # parse tree -> .carto/graph.json (+ .carto/sources/ text cache)
+carto index                         # parse tree -> .carto/graph.db (+ .carto/sources/ text cache)
 carto query search cap_abi          # JSONL answers on stdout, pipeable with jq
+carto export --graph .carto/graph.db --out graph.json   # canonical JSON for diffs/review
 carto query impact package:cap-abi --json
 carto validate                      # graph invariants
 carto html                          # write .carto/dist/index.html — single self-contained bundle
@@ -29,7 +30,7 @@ carto version
 #   .carto/dist/index.html
 ```
 
-`carto index` is deterministic: same tree + same HEAD → byte-identical `graph.json` (covered by a golden snapshot test).
+`carto index` is deterministic: same tree + same HEAD → byte-identical `carto export` output (covered by a golden snapshot test on the exported JSON).
 
 ## Query verbs
 
@@ -65,9 +66,9 @@ All output is JSON — one line per result (JSONL), or a single document with `-
 
 Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbol:crates/cap-abi/src/lib.rs::parse_document`, `package:cap-abi`, `contract:cap-abi`, `deployable:server`, `generated:assemblies`, `doc:docs/architecture/bus.md`.
 
-## The graph (`graph.json`)
+## The store (`graph.db`, SQLite)
 
-Single versioned JSON document (`formatVersion: 1`).
+Single versioned SQLite database (`meta.formatVersion = 1`): `nodes(id, kind, label, path, package, complexity, churn, drift, doc)` with `doc` holding the full node JSON, `edges(from_id, to_id, type, confidence, reason)` indexed on both endpoints and type, and `meta` holding repo/generator/cycles/summaries. Queries run as indexed SQL; `carto export` reconstructs the byte-identical JSON document.
 
 - **Nodes**: `repo`, `workspace` (cargo/go/npm), `package` (crate / go package / npm package), `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`. The Rust parser also re-parses macro invocation bodies (`cfg_if!`/`cfg_rt!`-style token trees), so feature-gated `mod` declarations and items are indexed; their spans are offset back into the file.
 - **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts` (config + `capabilities.json`), `implements` (contract `implemented_by` globs), `loads` (generated `aliases` mentioned in sources), `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
@@ -115,13 +116,13 @@ v0.1 numbers on the pilot (316 Rust files, 48 crates, release build, laptop-clas
 cargo test          # fixture-repo integration tests: determinism, golden snapshot, all verbs, validate, exit codes
 ```
 
-Self-host check: `cargo run --release -- index --root . --out .carto && cargo run --release -- validate --graph .carto/graph.json` indexes this repo and validates its own graph.
+Self-host check: `cargo run --release -- index --root . --out .carto && cargo run --release -- validate --graph .carto/graph.db` indexes this repo and validates its own graph.
 
 ## Roadmap
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | CLI skeleton, tree-sitter Rust, `graph.json`, query verbs, validate | **this** |
+| v0.1 | CLI skeleton, tree-sitter Rust, graph store, query verbs, validate | merged |
 | v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | **this** |
 | v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links); semantic zoom/Sugiyama next |
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | **this** (in the bundle: impact rings + dimming, saved views in localStorage, subgraph highlight + dead-weight list) |
