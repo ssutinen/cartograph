@@ -758,3 +758,40 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     assert!(v["count"].as_u64().unwrap() >= 1, "TestServeHTTP covers ServeHTTP: {v}");
 }
+
+#[test]
+fn go_root_module_subpackages_get_package_nodes() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-goroot-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("internal/foo")).unwrap();
+    fs::create_dir_all(dir.join("cmd/app")).unwrap();
+    fs::write(dir.join("go.mod"), "module example.com/rootmod\n\ngo 1.27\n").unwrap();
+    fs::write(dir.join("internal/foo/foo.go"), "package foo\n\nfunc Foo() int {\n    return 1\n}\n").unwrap();
+    fs::write(
+        dir.join("cmd/app/main.go"),
+        "package main\n\nimport \"example.com/rootmod/internal/foo\"\n\nfunc main() {\n    _ = foo.Foo()\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".carto.toml"), "[repo]\nname = \"goroot\"\nlanguages = [\"go\"]\n").unwrap();
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["node", "package:internal/foo", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "root-module subpackage node must exist: {}", String::from_utf8_lossy(&o.stderr));
+
+    let o = query(&graph, &["deps", "file:cmd/app/main.go", "--out", "--type", "imports", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let edges = v["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e["to"] == "package:internal/foo"), "import edge resolves: {edges:?}");
+
+    let mut cmd = carto();
+    cmd.args(["validate", "--graph"]).arg(graph.join("graph.db"));
+    let o = run(&mut cmd);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["ok"], true, "validate must pass on a root go module: {v}");
+}

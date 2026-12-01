@@ -186,6 +186,13 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
     let mut go_modules: Vec<GoModule> = Vec::new();
     let mut go_packages: Vec<Package> = Vec::new();
     let mut go_pkg_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let go_module_covers = |gm_dir: &str, fdir: &str| -> bool {
+        if gm_dir == "." || gm_dir.is_empty() {
+            true
+        } else {
+            fdir == gm_dir || fdir.starts_with(&format!("{gm_dir}/"))
+        }
+    };
     for gm in &disc.go_mods {
         let text = std::fs::read_to_string(root.join(gm)).map_err(|e| format!("read {gm}: {e}"))?;
         let module = text
@@ -213,14 +220,18 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
         go_modules.push(GoModule { id, dir: dir.clone(), module: module.clone(), requires });
         for f in &disc.go {
             let fdir = normalize_rel(Path::new(f).parent().map(crate::model::path_to_string).unwrap_or_else(|| ".".to_string()).as_str());
-            if fdir == dir || fdir.starts_with(&format!("{dir}/")) {
+            if go_module_covers(dir.as_str(), fdir.as_str()) {
                 let pkg_id = if fdir == dir || fdir == "." { format!("package:{dir}") } else { format!("package:{fdir}") };
                 go_pkg_dirs.entry(pkg_id).or_insert(fdir);
             }
         }
     }
     for (pkg_id, fdir) in &go_pkg_dirs {
-        let gm = go_modules.iter().find(|m| fdir == &m.dir || fdir.starts_with(&format!("{}/", m.dir))).or_else(|| go_modules.first());
+        let gm = go_modules
+            .iter()
+            .filter(|m| go_module_covers(&m.dir, fdir))
+            .max_by_key(|m| m.dir.len())
+            .or_else(|| go_modules.first());
         let mut declared = Vec::new();
         if let Some(gm) = gm {
             for req in &gm.requires {

@@ -60,11 +60,14 @@ pub fn add_file_nodes(
         let file_id = format!("file:{f}");
         let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
         for s in &pf.symbols {
-            let (sid, kind) = if s.is_test {
+let (sid, kind) = if s.is_test {
                 (format!("test:{f}::{}", s.qual), KIND_TEST)
             } else {
                 (format!("symbol:{f}::{}", s.qual), KIND_SYMBOL)
             };
+            if g.nodes.contains_key(&sid) {
+                continue;
+            }
             let mut n = Node::new(&sid, kind);
             n.label = Some(s.name.clone());
             n.path = Some(f.clone());
@@ -105,7 +108,8 @@ pub fn resolve_uses(
             if lang_is_go {
                 let gm = go_modules
                     .iter()
-                    .find(|m| raw == &m.module || raw.starts_with(&format!("{}/", m.module)));
+                    .filter(|m| raw == &m.module || raw.starts_with(&format!("{}/", m.module)))
+                    .max_by_key(|m| m.module.len());
                 match gm {
                     Some(gm) => {
                         let sub = raw.strip_prefix(&gm.module).unwrap_or("").trim_start_matches('/');

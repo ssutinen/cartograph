@@ -298,6 +298,9 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             } else {
                 (format!("symbol:{f}::{}", s.qual), KIND_SYMBOL)
             };
+            if g.nodes.contains_key(&id) {
+                continue;
+            }
             let mut n = Node::new(&id, kind);
             n.label = Some(s.name.clone());
             n.path = Some(f.clone());
