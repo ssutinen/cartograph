@@ -1,4 +1,16 @@
+use crate::lang::{qual, text};
 use tree_sitter::{Node, Parser};
+
+const BRANCH_KINDS: &[&str] = &[
+    "if_expression",
+    "while_expression",
+    "for_expression",
+    "loop_expression",
+    "match_arm",
+    "try_expression",
+];
+const BINARY_KIND: &str = "binary_operator";
+const SIG_STOP: &[char] = &['{', ';', '='];
 
 #[derive(Clone)]
 pub struct ParsedFile {
@@ -104,44 +116,8 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
     }
 }
 
-fn text(node: Node, src: &[u8]) -> String {
-    node.utf8_text(src).unwrap_or("").to_string()
-}
-
-fn qual(scope: &[String], name: &str) -> String {
-    let mut parts = scope.to_vec();
-    parts.push(name.to_string());
-    parts.join("::")
-}
-
-fn signature_of(node: Node, src: &[u8]) -> String {
-    let raw = node.utf8_text(src).unwrap_or("");
-    let cut = raw
-        .find(['{', ';', '='])
-        .unwrap_or(raw.len());
-    let head = &raw[..cut];
-    let collapsed: String = head.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(240).collect()
-}
-
 fn count_complexity(node: Node, src: &[u8]) -> u64 {
-    let mut n = 0u64;
-    match node.kind() {
-        "if_expression" | "while_expression" | "for_expression" | "loop_expression"
-        | "match_arm" | "try_expression" => n += 1,
-        "binary_operator" => {
-            let t = node.utf8_text(src).unwrap_or("");
-            if t.contains("&&") || t.contains("||") {
-                n += 1;
-            }
-        }
-        _ => {}
-    }
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        n += count_complexity(ch, src);
-    }
-    n
+    crate::lang::count_complexity(node, src, BRANCH_KINDS, BINARY_KIND)
 }
 
 fn attr_text(node: Node, src: &[u8]) -> Option<String> {
@@ -260,21 +236,20 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
 }
 
 fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, is_test: bool) {
-    let q = qual(&st.scope, &name);
     let in_impl = st.in_impl.last().copied().unwrap_or(false);
-    let parent = st.scope.join("::");
-    st.symbols.push(Symbol {
-        span: (node.start_byte(), node.end_byte()),
-        loc: (node.end_position().row - node.start_position().row + 1) as u64,
-        complexity: 1 + count_complexity(node, st.src),
-        signature: signature_of(node, st.src),
-        qual: q,
+    crate::lang::add_symbol(
+        &mut st.symbols,
+        &st.scope,
+        st.src,
+        node,
+        kind,
         name,
-        kind: kind.to_string(),
-        is_test,
         in_impl,
-        parent,
-    });
+        is_test,
+        SIG_STOP,
+        BRANCH_KINDS,
+        BINARY_KIND,
+    );
 }
 
 fn visit(node: Node, st: &mut State) {
