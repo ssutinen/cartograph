@@ -43,6 +43,8 @@ enum Command {
     Validate {
         #[arg(long, default_value = ".carto/graph.db")]
         graph: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     Html {
         #[arg(long, default_value = ".carto/graph.db")]
@@ -67,7 +69,7 @@ struct QueryArgs {
     sources: Option<PathBuf>,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 enum Verb {
     Node { id: String },
     Deps {
@@ -82,6 +84,8 @@ enum Verb {
         types: Vec<String>,
         #[arg(long, default_value_t = 1)]
         depth: usize,
+        #[arg(long)]
+        external: bool,
     },
     Search {
         term: String,
@@ -136,6 +140,9 @@ enum Verb {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
+    Coverage {
+        id: String,
+    },
     Stats,
     Diff { a: PathBuf, b: PathBuf },
 }
@@ -156,6 +163,15 @@ fn print_line(line: &str) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
+}
+
+fn empty_result(context: &str) -> u8 {
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        json!({"empty": true, "note": "no matching results", "query": context})
+    );
+    1
 }
 
 fn load_db(path: &PathBuf) -> Result<rusqlite::Connection, String> {
@@ -199,7 +215,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             let db = load_db(&args.graph)?;
             let verb = match args.verb {
                 Verb::Node { id } => query::Verb::Node { id },
-                Verb::Deps { id, in_, out, both, types, depth } => {
+                Verb::Deps { id, in_, out, both, types, depth, external } => {
                     let dir = if both || (!in_ && !out) {
                         "both"
                     } else if in_ {
@@ -207,7 +223,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     } else {
                         "out"
                     };
-                    query::Verb::Deps { id, dir: dir.to_string(), types, depth }
+                    query::Verb::Deps { id, dir: dir.to_string(), types, depth, external }
                 }
                 Verb::Search { term, kind, limit } => {
                     query::Verb::Search { term, kind, limit }
@@ -228,7 +244,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     });
                     let resp = query::source(&db, &id, &sources)?;
                     if resp.items.is_empty() {
-                        return Ok(1);
+                        return Ok(empty_result(&format!("source {id}")));
                     }
                     if args.json {
                         let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
@@ -249,7 +265,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     });
                     let resp = query::grep(&sources, &pattern, path.as_deref(), limit)?;
                     if resp.items.is_empty() {
-                        return Ok(1);
+                        return Ok(empty_result(&format!("grep {pattern}")));
                     }
                     if args.json {
                         let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
@@ -262,6 +278,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     return Ok(0);
                 }
                 Verb::List { kind, package, limit } => query::Verb::List { kind, package, limit },
+                Verb::Coverage { id } => query::Verb::Coverage { id },
                 Verb::Stats => query::Verb::Stats,
                 Verb::Diff { .. } => {
                     let a = match &args.verb { Verb::Diff { a, .. } => a.clone(), _ => unreachable!() };
@@ -281,7 +298,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             };
             let resp = query::execute(&db, &verb)?;
             if resp.items.is_empty() {
-                return Ok(1);
+                return Ok(empty_result(&format!("{verb:?}")));
             }
             if args.json {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
@@ -293,10 +310,14 @@ fn run(cli: Cli) -> Result<u8, String> {
             }
             Ok(0)
         }
-        Command::Validate { graph } => {
+        Command::Validate { graph, json } => {
             let g = Graph::from_db(&graph)?;
             let (report, ok) = validate::run(&g);
-            print_line(&serde_json::to_string_pretty(&report).unwrap());
+            if json {
+                print_line(&serde_json::to_string(&report).unwrap());
+            } else {
+                print_line(&serde_json::to_string_pretty(&report).unwrap());
+            }
             Ok(if ok { 0 } else { 2 })
         }
         Command::Export { graph, out } => {

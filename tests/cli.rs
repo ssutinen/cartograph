@@ -653,3 +653,50 @@ fn query_grep_cards_and_tiers() {
     let used: Vec<&str> = v["used"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     assert!(used.contains(&"module:crates/alpha/src/lib.rs::util"), "unfiltered keeps contains: {used:?}");
 }
+
+#[test]
+fn query_ux_suggestions_coverage_external_and_empty() {
+    let dir = fixture_dir("ux");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["node", "package:alpah"]);
+    assert_eq!(o.status.code(), Some(2), "unknown node -> exit 2");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("did you mean:") && err.contains("package:alpha"), "suggestion in error: {err}");
+
+    let o = query(&graph, &["coverage", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let tests: Vec<&str> = v["tests"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(tests.contains(&"test:crates/alpha/src/lib.rs::test_run"), "coverage(run) lists test_run: {tests:?}");
+
+    let o = query(&graph, &["coverage", "file:crates/alpha/src/lib.rs", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["count"].as_u64().unwrap() >= 1, "file coverage finds tests in file: {v}");
+
+    let o = query(&graph, &["deps", "file:crates/alpha/src/lib.rs", "--external", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v.get("external").is_some(), "--external adds external map: {v}");
+
+    let o = query(&graph, &["deps", "file:crates/alpha/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v.get("external").is_none(), "no --external -> no external key: {v}");
+
+    let o = query(&graph, &["search", "zzz-no-such-thing", "--kind", "package"]);
+    assert_eq!(o.status.code(), Some(1), "empty result -> exit 1");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("\"empty\":true") || err.contains("\"empty\": true"), "explicit empty marker on stderr: {err}");
+    assert!(o.stdout.is_empty(), "stdout stays clean for piping");
+
+    let mut cmd = carto();
+    cmd.args(["validate", "--graph"]).arg(graph.join("graph.db")).arg("--json");
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(text.lines().count(), 1, "validate --json is a single line: {text}");
+    let v: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(v["ok"], true);
+}
