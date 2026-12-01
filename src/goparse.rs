@@ -64,6 +64,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         uses: st.uses,
         pub_uses: Vec::new(),
         calls: st.calls,
+        path_refs: Vec::new(),
         structs: st.structs,
         field_refs: st.field_refs,
         results: st.results,
@@ -460,8 +461,9 @@ fn visit(node: Node, st: &mut State) {
                     ),
                     _ => (text(f, st.src), false, String::new(), Vec::new()),
                 };
-                if let Some(caller) = st.caller.last() {
+                {
                     if !callee.is_empty() {
+                        let caller = st.caller.last().cloned().unwrap_or_default();
                         let (self_var, self_ty) = st.recv.last().cloned().unwrap_or_default();
                         let base_ty = if receiver.is_empty()
                             || !receiver.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')

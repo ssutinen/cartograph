@@ -128,6 +128,7 @@ pub(crate) fn stats(db: &Connection) -> Result<Resp, String> {
         }
     }
     let mut unresolved_sites_total = 0u64;
+    let mut unresolved_external_total = 0u64;
     {
         let mut stmt = db
             .prepare("SELECT doc FROM nodes WHERE kind='file'")
@@ -138,6 +139,9 @@ pub(crate) fn stats(db: &Connection) -> Result<Resp, String> {
             if let Ok(v) = serde_json::from_str::<Value>(&d) {
                 if let Some(n) = v.get("unresolved_sites").and_then(|x| x.as_u64()) {
                     unresolved_sites_total += n;
+                }
+                if let Some(n) = v.get("unresolved_external").and_then(|x| x.as_u64()) {
+                    unresolved_external_total += n;
                 }
             }
         }
@@ -153,6 +157,7 @@ pub(crate) fn stats(db: &Connection) -> Result<Resp, String> {
         "cycles": {"package": cycles.package.len(), "file": cycles.file.len()},
         "drift": {"packagesWithDrift": drift_pkgs, "entries": drift_entries},
         "unresolvedSites": unresolved_sites_total,
+        "unresolvedExternalSites": unresolved_external_total,
         "packageFanIn": top(fan_in),
         "packageFanOut": top(fan_out),
         "hotspotsTop10": hot.items,
