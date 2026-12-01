@@ -55,6 +55,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         uses: st.uses,
         calls: st.calls,
         structs: std::collections::HashMap::new(),
+        field_refs: std::collections::HashMap::new(),
     }
 }
 

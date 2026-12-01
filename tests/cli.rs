@@ -715,7 +715,7 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     fs::write(dir.join("go.mod"), "module example.com/mux\n\ngo 1.27\n").unwrap();
     fs::write(
         dir.join("mux.go"),
-        "package mux\n\nimport \"sync\"\n\ntype Mux struct {\n\tpool sync.Pool\n\ttree *node\n}\n\ntype node struct{}\n\nfunc (n *node) FindRoute() {}\n\nfunc (mx *Mux) Get(pattern string) {}\n\nfunc (mx *Mux) NotFoundHandler() {}\n\nfunc (mx *Mux) ServeHTTP() {\n\tmx.pool.Get()\n\tmx.NotFoundHandler()\n\tmx.tree.FindRoute()\n}\n",
+        "package mux\n\nimport (\n\t\"net/http\"\n\t\"sync\"\n)\n\ntype Mux struct {\n\tpool    sync.Pool\n\ttree    *node\n\thandler http.Handler\n}\n\ntype node struct{}\n\nfunc (n *node) FindRoute() {}\n\nfunc (mx *Mux) Get(pattern string) {}\n\nfunc (mx *Mux) NotFoundHandler() {}\n\nfunc (mx *Mux) routeHTTP() {}\n\nfunc (mx *Mux) updateRouteHandler() {\n\tmx.handler = http.HandlerFunc(mx.routeHTTP)\n}\n\nfunc (mx *Mux) ServeHTTP() {\n\tmx.pool.Get()\n\tmx.NotFoundHandler()\n\tmx.tree.FindRoute()\n\tmx.handler.ServeHTTP()\n}\n",
     )
     .unwrap();
     fs::write(
@@ -747,6 +747,10 @@ fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
     assert!(
         !tos.contains(&"symbol:mux.go::Mux::Get"),
         "mx.pool.Get() must not match Mux::Get (field type sync.Pool): {tos:?}"
+    );
+    assert!(
+        edges.iter().any(|e| e["to"] == "symbol:mux.go::Mux::routeHTTP" && e["reason"] == "field-assignment-match"),
+        "mx.handler.ServeHTTP() must resolve to routeHTTP via the handler field assignment: {tos:?}"
     );
 
     let o = query(&graph, &["list", "--kind", "test"]);
