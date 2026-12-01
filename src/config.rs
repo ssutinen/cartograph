@@ -17,6 +17,16 @@ pub struct CartoConfig {
     pub contracts: Vec<ContractCfg>,
     #[serde(default)]
     pub generated: Vec<GeneratedCfg>,
+    #[serde(default)]
+    pub trace: TraceCfg,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TraceCfg {
+    #[serde(default)]
+    pub runners: Vec<String>,
+    #[serde(default)]
+    pub redaction_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

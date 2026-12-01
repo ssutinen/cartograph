@@ -54,7 +54,57 @@ enum Command {
         #[arg(long)]
         sources: Option<PathBuf>,
     },
+    Trace(TraceArgs),
     Version,
+}
+
+#[derive(Args)]
+struct TraceArgs {
+    #[command(subcommand)]
+    cmd: TraceCmd,
+}
+
+#[derive(Subcommand)]
+enum TraceCmd {
+    Record {
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    Merge {
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = ".carto/observed.db")]
+        out: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    Forget {
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long)]
+        before: String,
+    },
+    Adapt {
+        runner: String,
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value = ".carto/traces")]
+        out_dir: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -67,6 +117,8 @@ struct QueryArgs {
     json: bool,
     #[arg(long, global = true)]
     sources: Option<PathBuf>,
+    #[arg(long, global = true)]
+    observed_db: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -87,11 +139,11 @@ fn print_line(line: &str) {
     let _ = out.flush();
 }
 
-fn empty_result(context: &str) -> u8 {
+fn empty_result_reason(context: &str, reason: &str) -> u8 {
     let _ = writeln!(
         io::stderr(),
         "{}",
-        json!({"empty": true, "note": "no matching results", "query": context})
+        json!({"empty": true, "reason": reason, "note": "no matching results", "query": context})
     );
     1
 }
@@ -143,6 +195,12 @@ fn run(cli: Cli) -> Result<u8, String> {
                     .map(|p| p.join("sources"))
                     .unwrap_or_else(|| PathBuf::from(".carto/sources"))
             });
+            let observed_db = args.observed_db.clone().unwrap_or_else(|| {
+                args.graph
+                    .parent()
+                    .map(|p| p.join("observed.db"))
+                    .unwrap_or_else(|| PathBuf::from(".carto/observed.db"))
+            });
             let resp = match &args.verb {
                 query::Verb::Source { id } => query::source(&db, id, &sources)?,
                 query::Verb::Grep { pattern, path, limit } => {
@@ -157,10 +215,62 @@ fn run(cli: Cli) -> Result<u8, String> {
                     let db2 = load_db(b)?;
                     query::diff(&da, &db2)?
                 }
+                query::Verb::Observed { id } => match query::open_observed_opt(&observed_db) {
+                    Some(obs) => query::observed(&db, &obs, id)?,
+                    None => {
+                        query::require(&db, id)?;
+                        let doc = serde_json::json!({
+                            "id": id,
+                            "executed": false,
+                            "hits": 0,
+                            "edges_out": [],
+                            "edges_in": [],
+                            "spans": [],
+                            "provenance": serde_json::Value::Null,
+                            "note": "no observed.db present (run `carto trace merge` first); evidence layer is additive",
+                        });
+                        query::Resp::one(doc)
+                    }
+                },
+                query::Verb::Drift { all } => match query::open_observed_opt(&observed_db) {
+                    Some(obs) => query::drift(&db, &args.graph, &obs, *all)?,
+                    None => query::Resp::one(serde_json::json!({
+                        "scope": {"sessions": 0, "label": "no observed.db present (run `carto trace merge` first)"},
+                        "possible_not_observed": {"count": 0, "items": []},
+                        "observed_not_provable": {"count": 0, "items": []},
+                        "stale_evidence": {"count": 0, "items": []},
+                    })),
+                },
+                query::Verb::Coverage { id, observed } if *observed => {
+                    query::coverage_observed(&db, query::open_observed_opt(&observed_db).as_ref(), id)?
+                }
                 _ => query::execute(&db, &args.verb)?,
             };
             if resp.items.is_empty() {
-                return Ok(empty_result(&format!("{:?}", args.verb)));
+                let evidence_verb = matches!(
+                    &args.verb,
+                    query::Verb::Coverage {
+                        observed: true,
+                        ..
+                    } | query::Verb::Observed { .. }
+                        | query::Verb::Drift { .. }
+                );
+                let reason = match &args.verb {
+                    query::Verb::Coverage { observed: true, .. } => {
+                        if query::open_observed_opt(&observed_db).is_some() {
+                            "zero-observed"
+                        } else {
+                            "no-evidence"
+                        }
+                    }
+                    _ => "no-matching-results",
+                };
+                if evidence_verb {
+                    if let Some(doc) = &resp.doc {
+                        print_line(&serde_json::to_string(doc).unwrap());
+                    }
+                }
+                return Ok(empty_result_reason(&format!("{:?}", args.verb), reason));
             }
             if args.json {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
@@ -193,6 +303,55 @@ fn run(cli: Cli) -> Result<u8, String> {
             print_line(&report.to_string());
             Ok(0)
         }
+        Command::Trace(args) => match args.cmd {
+            TraceCmd::Record {
+                graph,
+                traces,
+                root,
+                check,
+            } => {
+                let cfg = config::load(&root)?;
+                let (report, findings) = carto::trace::record(&graph, &traces, &cfg)?;
+                print_line(&report.to_string());
+                Ok(if check && findings > 0 { 1 } else { 0 })
+            }
+            TraceCmd::Merge {
+                graph,
+                traces,
+                session,
+                out,
+                root,
+            } => {
+                let report = carto::trace::merge(&graph, &traces, session.as_deref(), &out, &root)?;
+                print_line(&report.to_string());
+                Ok(0)
+            }
+            TraceCmd::Forget { traces, before } => {
+                let report = carto::trace::forget(&traces, &before)?;
+                print_line(&report.to_string());
+                Ok(0)
+            }
+            TraceCmd::Adapt {
+                runner,
+                graph,
+                input,
+                out_dir,
+                root,
+            } => match runner.as_str() {
+                "cargo-test" => {
+                    let report = carto::trace::adapt_cargo_test(&graph, input.as_deref(), &out_dir)?;
+                    print_line(&report.to_string());
+                    Ok(0)
+                }
+                "llvm-cov" => {
+                    let input = input.ok_or_else(|| "llvm-cov adapter needs --input <coverage.json>".to_string())?;
+                    let report = carto::trace::adapt_llvm_cov(&graph, &input, &out_dir, &root)?;
+                    print_line(&report.to_string());
+                    Ok(0)
+                }
+                other => Err(format!("unknown runner adapter '{other}' (v1 ships cargo-test, llvm-cov)")),
+            },
+        },
         Command::Version => {
             print_line(&json!({
                 "name": "carto",
