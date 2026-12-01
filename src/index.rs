@@ -1,9 +1,9 @@
-use crate::churn;
-use crate::config::{self};
-use crate::manifest::{self};
+use crate::churn::{self, GitInfo};
+use crate::config::{self, CartoConfig};
+use crate::manifest::{self, Manifests};
 use crate::model::*;
 use crate::rustparse::{self, ParsedFile};
-use crate::walk;
+use crate::walk::{self, Discovered};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,34 +16,52 @@ pub struct IndexOutcome {
     pub seconds: f64,
 }
 
+struct Inputs {
+    cfg: CartoConfig,
+    git: GitInfo,
+    churn: HashMap<String, (u64, Option<String>)>,
+    disc: Discovered,
+    manifests: Manifests,
+}
+
+struct ParsedSources {
+    rust: BTreeMap<String, ParsedFile>,
+    lang: BTreeMap<String, ParsedFile>,
+    lang_of: BTreeMap<String, String>,
+    all: BTreeMap<String, ParsedFile>,
+}
+
+struct ModuleMaps {
+    module_file: HashMap<(String, String), String>,
+    file_modpath: HashMap<String, (String, String)>,
+    mod_node_of_file: HashMap<String, String>,
+    pkg_root_file: HashMap<String, String>,
+    crate_to_pkg: HashMap<String, String>,
+}
+
+struct ImportMaps {
+    file_imports: HashMap<String, Vec<String>>,
+    pkg_actual: HashMap<String, BTreeSet<String>>,
+    file_externals: HashMap<String, BTreeSet<String>>,
+    pkg_externals: HashMap<String, BTreeSet<String>>,
+}
+
 pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<IndexOutcome, String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("root {}: {e}", root.display()))?;
-    let cfg = match config_path {
-        Some(p) => config::load_path(p)?,
-        None => config::load(&root)?,
-    };
     let t0 = Instant::now();
-    let git = churn::git_info(&root);
-    let churn = churn::churn_map(&root);
-    let disc = walk::discover(&root, &cfg)?;
-    let manifests = manifest::parse(&root, &disc)?;
+    let inputs = load_inputs(&root, config_path)?;
 
-    let repo_name = cfg
-        .repo
-        .name
-        .clone()
-        .or_else(|| root.file_name().map(|s| s.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "repo".to_string());
+    let repo_name = repo_name(&root, &inputs.cfg);
     let repo_id = format!("repo:{repo_name}");
     let mut g = Graph::new(
         RepoInfo {
             id: repo_id.clone(),
             name: repo_name,
             root: ".".to_string(),
-            head: git.head.clone(),
-            dirty: git.dirty,
+            head: inputs.git.head.clone(),
+            dirty: inputs.git.dirty,
         },
         crate::version(),
     );
@@ -51,43 +69,103 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     repo_node.label = Some(repo_id.clone());
     g.add_node(repo_node);
 
+    let pkg_workspace = add_workspace_nodes(&mut g, &repo_id, &inputs.manifests);
+    let mut pkg_dirs = add_cargo_package_nodes(&mut g, &repo_id, &inputs.manifests, &pkg_workspace);
+    pkg_dirs.extend(add_lang_package_nodes(&mut g, &repo_id, &inputs.manifests, &pkg_workspace));
+    pkg_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let file_pkg = map_files_to_packages(&inputs.disc, &pkg_dirs);
+    let sources = parse_sources(&root, &inputs.disc)?;
+    let modules = resolve_modules(&sources.rust, &file_pkg, &inputs.manifests, &inputs.disc.rust);
+
+    add_rust_file_nodes(
+        &mut g,
+        &inputs.disc.rust,
+        &sources.rust,
+        &file_pkg,
+        &modules.mod_node_of_file,
+        &inputs.churn,
+        &repo_id,
+    );
+    crate::lang::add_file_nodes(&mut g, &sources.lang, &sources.lang_of, &file_pkg, &inputs.churn, &repo_id);
+    add_rust_module_symbol_nodes(&mut g, &sources.rust, &file_pkg, &modules.mod_node_of_file, &inputs.churn);
+    add_doc_nodes(&mut g, &repo_id, &inputs.disc.docs, &inputs.churn);
+    add_config_nodes(&mut g, &repo_id, &inputs.cfg);
+    crate::lang::add_config_edges(&mut g, &root, &inputs.cfg.contracts, &inputs.cfg.deployables, &inputs.cfg.generated, &inputs.disc.ts)?;
+
+    let mut imports = resolve_rust_imports(
+        &mut g,
+        &sources.rust,
+        &modules.file_modpath,
+        &file_pkg,
+        &modules.crate_to_pkg,
+        &modules.module_file,
+        &modules.pkg_root_file,
+    );
+    link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports);
+    add_call_edges(&mut g, &sources.rust, &imports.file_imports);
+    add_test_edges(&mut g, &sources.rust);
+    add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust)?;
+
+    compute_package_drift(&mut g, &inputs.manifests, &imports.pkg_actual, &imports.pkg_externals, &imports.file_externals);
+    compute_cycles(&mut g, &inputs.manifests, &inputs.disc);
+
+    g.finalize_edges();
+    g.compute_summaries();
+
+    let (graph_path, out_dir) = write_outputs(&g, &root, out_dir, &inputs.disc)?;
+    Ok(IndexOutcome {
+        seconds: t0.elapsed().as_secs_f64(),
+        graph: g,
+        graph_path,
+        out_dir,
+    })
+}
+
+fn load_inputs(root: &Path, config_path: Option<&Path>) -> Result<Inputs, String> {
+    let cfg = match config_path {
+        Some(p) => config::load_path(p)?,
+        None => config::load(root)?,
+    };
+    let git = churn::git_info(root);
+    let churn = churn::churn_map(root);
+    let disc = walk::discover(root, &cfg)?;
+    let manifests = manifest::parse(root, &disc)?;
+    Ok(Inputs {
+        cfg,
+        git,
+        churn,
+        disc,
+        manifests,
+    })
+}
+
+fn repo_name(root: &Path, cfg: &CartoConfig) -> String {
+    cfg.repo
+        .name
+        .clone()
+        .or_else(|| root.file_name().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "repo".to_string())
+}
+
+fn add_workspace_nodes(g: &mut Graph, repo_id: &str, manifests: &Manifests) -> HashMap<String, String> {
     let mut pkg_workspace: HashMap<String, String> = HashMap::new();
     for ws in &manifests.workspaces {
         let mut n = Node::new(&ws.id, KIND_WORKSPACE);
         n.label = Some(format!("cargo workspace {}", ws.dir));
         n.path = Some(ws.dir.clone());
         g.add_node(n);
-        g.add_edge(&repo_id, &ws.id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &ws.id, EDGE_CONTAINS, CONF_CERTAIN, None);
         for m in &ws.members {
             pkg_workspace.insert(m.clone(), ws.id.clone());
         }
-    }
-    let mut pkg_dirs: Vec<(String, String)> = Vec::new();
-    for p in &manifests.packages {
-        let mut n = Node::new(&p.id, KIND_PACKAGE);
-        n.label = Some(p.name.clone());
-        n.path = Some(p.dir.clone());
-        n.declared_deps = Some(p.declared.clone());
-        if !p.dev_declared.is_empty() {
-            n.dev_dependencies = Some(p.dev_declared.clone());
-        }
-        if !p.build_declared.is_empty() {
-            n.build_dependencies = Some(p.build_declared.clone());
-        }
-        g.add_node(n);
-        let parent = pkg_workspace
-            .get(&p.id)
-            .cloned()
-            .unwrap_or_else(|| repo_id.clone());
-        g.add_edge(&parent, &p.id, EDGE_CONTAINS, CONF_CERTAIN, None);
-        pkg_dirs.push((p.dir.clone(), p.id.clone()));
     }
     for gm in &manifests.go_modules {
         let mut n = Node::new(&gm.id, KIND_WORKSPACE);
         n.label = Some(format!("go module {}", gm.module));
         n.path = Some(gm.dir.clone());
         g.add_node(n);
-        g.add_edge(&repo_id, &gm.id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &gm.id, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
     for dir in &manifests.npm_workspace_dirs {
         let wid = format!("workspace:npm:{dir}");
@@ -95,41 +173,76 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.label = Some(format!("npm workspace {dir}"));
         n.path = Some(dir.clone());
         g.add_node(n);
-        g.add_edge(&repo_id, &wid, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &wid, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
+    pkg_workspace
+}
+
+fn package_node(p: &manifest::Package) -> Node {
+    let mut n = Node::new(&p.id, KIND_PACKAGE);
+    n.label = Some(p.name.clone());
+    n.path = Some(p.dir.clone());
+    n.declared_deps = Some(p.declared.clone());
+    if !p.dev_declared.is_empty() {
+        n.dev_dependencies = Some(p.dev_declared.clone());
+    }
+    if !p.build_declared.is_empty() {
+        n.build_dependencies = Some(p.build_declared.clone());
+    }
+    n
+}
+
+fn add_cargo_package_nodes(
+    g: &mut Graph,
+    repo_id: &str,
+    manifests: &Manifests,
+    pkg_workspace: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut pkg_dirs: Vec<(String, String)> = Vec::new();
+    for p in &manifests.packages {
+        g.add_node(package_node(p));
+        let parent = pkg_workspace
+            .get(&p.id)
+            .cloned()
+            .unwrap_or_else(|| repo_id.to_string());
+        g.add_edge(&parent, &p.id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        pkg_dirs.push((p.dir.clone(), p.id.clone()));
+    }
+    pkg_dirs
+}
+
+fn add_lang_package_nodes(
+    g: &mut Graph,
+    repo_id: &str,
+    manifests: &Manifests,
+    pkg_workspace: &HashMap<String, String>,
+) -> Vec<(String, String)> {
     let all_packages: Vec<&manifest::Package> = manifests
         .packages
         .iter()
         .chain(manifests.go_packages.iter())
         .chain(manifests.npm_packages.iter())
         .collect();
+    let mut pkg_dirs: Vec<(String, String)> = Vec::new();
     for p in &all_packages {
         if p.id.starts_with("package:") && g.nodes.contains_key(&p.id) {
             continue;
         }
-        let mut n = Node::new(&p.id, KIND_PACKAGE);
-        n.label = Some(p.name.clone());
-        n.path = Some(p.dir.clone());
-        n.declared_deps = Some(p.declared.clone());
-        if !p.dev_declared.is_empty() {
-            n.dev_dependencies = Some(p.dev_declared.clone());
-        }
-        if !p.build_declared.is_empty() {
-            n.build_dependencies = Some(p.build_declared.clone());
-        }
-        g.add_node(n);
+        g.add_node(package_node(p));
         let parent = if p.id.starts_with("package:") && manifests.go_packages.iter().any(|g2| g2.id == p.id) {
-            manifests.go_modules.iter().find(|m| p.dir == m.dir || p.dir.starts_with(&format!("{}/", m.dir))).map(|m| m.id.clone()).unwrap_or_else(|| repo_id.clone())
+            manifests.go_modules.iter().find(|m| p.dir == m.dir || p.dir.starts_with(&format!("{}/", m.dir))).map(|m| m.id.clone()).unwrap_or_else(|| repo_id.to_string())
         } else if manifests.npm_packages.iter().any(|n2| n2.id == p.id) {
-            manifests.npm_workspace_dirs.iter().find(|d| p.dir == **d || p.dir.starts_with(&format!("{d}/"))).map(|d| format!("workspace:npm:{d}")).unwrap_or_else(|| repo_id.clone())
+            manifests.npm_workspace_dirs.iter().find(|d| p.dir == **d || p.dir.starts_with(&format!("{d}/"))).map(|d| format!("workspace:npm:{d}")).unwrap_or_else(|| repo_id.to_string())
         } else {
-            pkg_workspace.get(&p.id).cloned().unwrap_or_else(|| repo_id.clone())
+            pkg_workspace.get(&p.id).cloned().unwrap_or_else(|| repo_id.to_string())
         };
         g.add_edge(&parent, &p.id, EDGE_CONTAINS, CONF_CERTAIN, None);
         pkg_dirs.push((p.dir.clone(), p.id.clone()));
     }
-    pkg_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    pkg_dirs
+}
 
+fn map_files_to_packages(disc: &Discovered, pkg_dirs: &[(String, String)]) -> HashMap<String, String> {
     let mut file_pkg: HashMap<String, String> = HashMap::new();
     for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()) {
         let pkg = pkg_dirs
@@ -138,16 +251,19 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             .map(|(_, id)| id.clone());
         file_pkg.insert(f.clone(), pkg.unwrap_or_default());
     }
+    file_pkg
+}
 
-    let mut parsed: BTreeMap<String, ParsedFile> = BTreeMap::new();
+fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String> {
+    let mut rust: BTreeMap<String, ParsedFile> = BTreeMap::new();
     for f in &disc.rust {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
-        parsed.insert(f.clone(), rustparse::parse_file(f, &src));
+        rust.insert(f.clone(), rustparse::parse_file(f, &src));
     }
-    let (parsed_lang, lang_of) = crate::lang::parse_all(&root, &disc.go, &disc.ts)?;
-    let mut all_parsed: BTreeMap<String, ParsedFile> = parsed.clone();
-    for (k, v) in &parsed_lang {
-        all_parsed.insert(k.clone(), ParsedFile {
+    let (lang, lang_of) = crate::lang::parse_all(root, &disc.go, &disc.ts)?;
+    let mut all: BTreeMap<String, ParsedFile> = rust.clone();
+    for (k, v) in &lang {
+        all.insert(k.clone(), ParsedFile {
             path: v.path.clone(),
             loc: v.loc,
             span: v.span,
@@ -161,8 +277,21 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             results: v.results.clone(),
         });
     }
+    Ok(ParsedSources {
+        rust,
+        lang,
+        lang_of,
+        all,
+    })
+}
 
-    let all_rust: HashSet<String> = disc.rust.iter().cloned().collect();
+fn resolve_modules(
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+    manifests: &Manifests,
+    rust_files: &[String],
+) -> ModuleMaps {
+    let all_rust: HashSet<String> = rust_files.iter().cloned().collect();
     let mut module_file: HashMap<(String, String), String> = HashMap::new();
     let mut file_modpath: HashMap<String, (String, String)> = HashMap::new();
     let mut mod_node_of_file: HashMap<String, String> = HashMap::new();
@@ -171,8 +300,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     for p in &manifests.packages {
         crate_to_pkg.insert(p.name.clone(), p.id.clone());
         crate_to_pkg.insert(p.name.replace('-', "_"), p.id.clone());
-        let files: Vec<String> = disc
-            .rust
+        let files: Vec<String> = rust_files
             .iter()
             .filter(|f| file_pkg.get(*f).map(|x| x == &p.id).unwrap_or(false))
             .cloned()
@@ -191,7 +319,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     let mut rounds = 0;
     loop {
         let mut changed = false;
-        for (f, pf) in &parsed {
+        for (f, pf) in parsed {
             let (pkg, fmp) = match file_modpath.get(f) {
                 Some(v) => v.clone(),
                 None => {
@@ -231,17 +359,34 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             break;
         }
     }
+    ModuleMaps {
+        module_file,
+        file_modpath,
+        mod_node_of_file,
+        pkg_root_file,
+        crate_to_pkg,
+    }
+}
 
-    let churn_of = |f: &str| -> Option<Churn> {
-        churn
-            .get(f)
-            .map(|(c, d)| Churn {
-                commits: *c,
-                last_touch: d.clone(),
-            })
-    };
+fn churn_of(churn: &HashMap<String, (u64, Option<String>)>, f: &str) -> Option<Churn> {
+    churn
+        .get(f)
+        .map(|(c, d)| Churn {
+            commits: *c,
+            last_touch: d.clone(),
+        })
+}
 
-    for f in &disc.rust {
+fn add_rust_file_nodes(
+    g: &mut Graph,
+    rust_files: &[String],
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+    mod_node_of_file: &HashMap<String, String>,
+    churn: &HashMap<String, (u64, Option<String>)>,
+    repo_id: &str,
+) {
+    for f in rust_files {
         let pf = &parsed[f];
         let id = format!("file:{f}");
         let mut n = Node::new(&id, KIND_FILE);
@@ -251,7 +396,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.loc = Some(pf.loc);
         n.span = Some((pf.span.0 as u64, pf.span.1 as u64));
         n.complexity = Some(pf.complexity);
-        n.churn = churn_of(f);
+        n.churn = churn_of(churn, f);
         let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
         n.package = pkg.clone();
         g.add_node(n);
@@ -259,13 +404,20 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             .get(f)
             .cloned()
             .or_else(|| pkg.clone())
-            .unwrap_or_else(|| repo_id.clone());
+            .unwrap_or_else(|| repo_id.to_string());
         g.add_edge(&parent, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
+}
 
-    crate::lang::add_file_nodes(&mut g, &parsed_lang, &lang_of, &file_pkg, &churn, &repo_id);
-
-    for (f, pf) in &parsed {
+fn add_rust_module_symbol_nodes(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+    mod_node_of_file: &HashMap<String, String>,
+    churn: &HashMap<String, (u64, Option<String>)>,
+) {
+    let all_rust: HashSet<String> = parsed.keys().cloned().collect();
+    for (f, pf) in parsed {
         let file_id = format!("file:{f}");
         let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
         for m in &pf.modules {
@@ -312,7 +464,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             n.signature = Some(s.signature.clone());
             n.symbol_kind = Some(s.kind.clone());
             n.complexity = Some(s.complexity);
-            n.churn = churn_of(f);
+            n.churn = churn_of(churn, f);
             n.package = pkg.clone();
             g.add_node(n);
             let parent = if s.parent.is_empty() {
@@ -327,27 +479,36 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             g.add_edge(&parent, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
         }
     }
+}
 
-    for d in &disc.docs {
+fn add_doc_nodes(
+    g: &mut Graph,
+    repo_id: &str,
+    docs: &[String],
+    churn: &HashMap<String, (u64, Option<String>)>,
+) {
+    for d in docs {
         let id = format!("doc:{d}");
         let mut n = Node::new(&id, KIND_DOC);
         n.label = Some(d.clone());
         n.path = Some(d.clone());
         n.language = Some("markdown".to_string());
-        n.churn = churn_of(d);
+        n.churn = churn_of(churn, d);
         g.add_node(n);
-        g.add_edge(&repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
+}
 
+fn add_config_nodes(g: &mut Graph, repo_id: &str, cfg: &CartoConfig) {
     for c in &cfg.contracts {
         let id = format!("contract:{}", c.name);
         let mut n = Node::new(&id, KIND_CONTRACT);
         n.label = Some(c.name.clone());
         n.path = c.path.clone();
         g.add_node(n);
-        g.add_edge(&repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
         if let Some(p) = &c.path {
-            attach_contains(&mut g, &id, p);
+            attach_contains(g, &id, p);
         }
     }
     for d in &cfg.deployables {
@@ -356,12 +517,12 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.label = Some(d.name.clone());
         n.path = d.path.clone();
         g.add_node(n);
-        g.add_edge(&repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
         for h in &d.hosts {
             g.add_edge(&id, h, EDGE_HOSTS, CONF_CERTAIN, None);
         }
         if let Some(p) = &d.path {
-            attach_contains(&mut g, &id, p);
+            attach_contains(g, &id, p);
         }
     }
     for gen in &cfg.generated {
@@ -370,25 +531,34 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.label = Some(gen.path.clone());
         n.path = Some(gen.path.clone());
         g.add_node(n);
-        g.add_edge(&repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+        g.add_edge(repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
         let rid = format!("recipe:{}", gen.recipe);
         if !g.nodes.contains_key(&rid) {
             let mut rn = Node::new(&rid, KIND_RECIPE);
             rn.label = Some(gen.recipe.clone());
             g.add_node(rn);
-            g.add_edge(&repo_id, &rid, EDGE_CONTAINS, CONF_CERTAIN, None);
+            g.add_edge(repo_id, &rid, EDGE_CONTAINS, CONF_CERTAIN, None);
         }
         g.add_edge(&id, &rid, EDGE_GENERATED_BY, CONF_CERTAIN, None);
-        attach_contains(&mut g, &id, &gen.path);
+        attach_contains(g, &id, &gen.path);
     }
-    crate::lang::add_config_edges(&mut g, &root, &cfg.contracts, &cfg.deployables, &cfg.generated, &disc.ts)?;
+}
 
+fn resolve_rust_imports(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_modpath: &HashMap<String, (String, String)>,
+    file_pkg: &HashMap<String, String>,
+    crate_to_pkg: &HashMap<String, String>,
+    module_file: &HashMap<(String, String), String>,
+    pkg_root_file: &HashMap<String, String>,
+) -> ImportMaps {
     let mut file_imports: HashMap<String, Vec<String>> = HashMap::new();
     let mut pkg_actual: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut file_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut pkg_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
 
-    for (f, pf) in &parsed {
+    for (f, pf) in parsed {
         let (pkg, fmp) = file_modpath
             .get(f)
             .cloned()
@@ -420,7 +590,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                     v.extend(rest.iter().cloned());
                     v
                 };
-                if let Some(target) = resolve_path_in_pkg(&pkg, &full, &module_file, &pkg_root_file) {
+                if let Some(target) = resolve_path_in_pkg(&pkg, &full, module_file, pkg_root_file) {
                     if target != *f {
                         g.add_edge(
                             &format!("file:{f}"),
@@ -439,7 +609,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                     g.add_edge(&pkg, tp, EDGE_IMPORTS, CONF_CERTAIN, None);
                     pkg_actual.entry(pkg.clone()).or_default().insert(tp.clone());
                 }
-                if let Some(target) = resolve_path_in_pkg(tp, &rest, &module_file, &pkg_root_file) {
+                if let Some(target) = resolve_path_in_pkg(tp, &rest, module_file, pkg_root_file) {
                     if target != *f {
                         g.add_edge(
                             &format!("file:{f}"),
@@ -455,7 +625,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                 && module_file.contains_key(&(pkg.clone(), root_seg.clone()))
             {
                 if let Some(target) =
-                    resolve_path_in_pkg(&pkg, &segs, &module_file, &pkg_root_file)
+                    resolve_path_in_pkg(&pkg, &segs, module_file, pkg_root_file)
                 {
                     if target != *f {
                         g.add_edge(
@@ -485,23 +655,51 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         }
     }
 
-    {
-        let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let ts_set: HashSet<String> = disc.ts.iter().cloned().collect();
-        crate::lang::resolve_uses(&mut g, &parsed_lang, &file_pkg, &manifests.go_modules, &ts_set, &mut file_imports, &mut pkg_actual, &mut externals_lang);
-        for (pkg, exts) in externals_lang {
-            if let Some(n) = g.nodes.get_mut(&pkg) {
-                let mut cur: Vec<String> = n.extra.get("external_deps").and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())).unwrap_or_default();
-                cur.extend(exts);
-                cur.sort();
-                cur.dedup();
-                n.extra.insert("external_deps".to_string(), json!(cur));
-            }
-        }
-        crate::lang::emit_calls(&mut g, &parsed_lang, &all_parsed, &file_imports);
+    ImportMaps {
+        file_imports,
+        pkg_actual,
+        file_externals,
+        pkg_externals,
     }
+}
 
-    for (f, pf) in &parsed {
+fn link_lang_edges(
+    g: &mut Graph,
+    inputs: &Inputs,
+    sources: &ParsedSources,
+    file_pkg: &HashMap<String, String>,
+    imports: &mut ImportMaps,
+) {
+    let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let ts_set: HashSet<String> = inputs.disc.ts.iter().cloned().collect();
+    crate::lang::resolve_uses(
+        g,
+        &sources.lang,
+        file_pkg,
+        &inputs.manifests.go_modules,
+        &ts_set,
+        &mut imports.file_imports,
+        &mut imports.pkg_actual,
+        &mut externals_lang,
+    );
+    for (pkg, exts) in externals_lang {
+        if let Some(n) = g.nodes.get_mut(&pkg) {
+            let mut cur: Vec<String> = n.extra.get("external_deps").and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())).unwrap_or_default();
+            cur.extend(exts);
+            cur.sort();
+            cur.dedup();
+            n.extra.insert("external_deps".to_string(), json!(cur));
+        }
+    }
+    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports);
+}
+
+fn add_call_edges(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_imports: &HashMap<String, Vec<String>>,
+) {
+    for (f, pf) in parsed {
         let mut by_name: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         for s in &pf.symbols {
             if s.kind == "fn" {
@@ -533,9 +731,9 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             match filtered.len() {
                 0 => {
                     let no_imports: Vec<String> = Vec::new();
-                    let imports = file_imports.get(f).unwrap_or(&no_imports);
+                    let imported = file_imports.get(f).unwrap_or(&no_imports);
                     let mut cands: Vec<String> = Vec::new();
-                    for tf in imports {
+                    for tf in imported {
                         if let Some(tpf) = parsed.get(tf) {
                             for s2 in &tpf.symbols {
                                 if s2.kind == "fn"
@@ -580,8 +778,10 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             }
         }
     }
+}
 
-    for (f, pf) in &parsed {
+fn add_test_edges(g: &mut Graph, parsed: &BTreeMap<String, ParsedFile>) {
+    for (f, pf) in parsed {
         for s in &pf.symbols {
             if !s.is_test {
                 continue;
@@ -605,9 +805,16 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             }
         }
     }
+}
 
+fn add_doc_reference_edges(
+    g: &mut Graph,
+    root: &Path,
+    disc: &Discovered,
+    parsed: &BTreeMap<String, ParsedFile>,
+) -> Result<(), String> {
     let mut name_index: HashMap<String, Vec<String>> = HashMap::new();
-    for (f, pf) in &parsed {
+    for (f, pf) in parsed {
         for s in &pf.symbols {
             if s.name.len() >= 4 {
                 let id = if s.is_test {
@@ -659,7 +866,16 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             g.add_edge(&format!("doc:{d}"), &t, EDGE_REFERENCES, CONF_INFERRED, Some("path-mention"));
         }
     }
+    Ok(())
+}
 
+fn compute_package_drift(
+    g: &mut Graph,
+    manifests: &Manifests,
+    pkg_actual: &HashMap<String, BTreeSet<String>>,
+    pkg_externals: &HashMap<String, BTreeSet<String>>,
+    file_externals: &HashMap<String, BTreeSet<String>>,
+) {
     for p in manifests.packages.iter().chain(manifests.go_packages.iter()).chain(manifests.npm_packages.iter()) {
         let actual: Vec<String> = pkg_actual
             .get(&p.id)
@@ -694,25 +910,31 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         }
     }
     let externals_by_file: HashMap<String, Vec<String>> = file_externals
-        .into_iter()
-        .map(|(k, v)| (k, v.into_iter().collect()))
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
         .collect();
     for (f, ext) in &externals_by_file {
         if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
             n.extra.insert("external_imports".to_string(), json!(ext));
         }
     }
+}
 
+fn compute_cycles(g: &mut Graph, manifests: &Manifests, disc: &Discovered) {
     let pkg_ids: Vec<String> = manifests.packages.iter().chain(manifests.go_packages.iter()).chain(manifests.npm_packages.iter()).map(|p| p.id.clone()).collect();
     let pkg_adj = g.adjacency(EDGE_IMPORTS, &pkg_ids);
     g.cycles.package = tarjan_scc(&pkg_ids, &pkg_adj);
     let file_ids: Vec<String> = disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).map(|f| format!("file:{f}")).collect();
     let file_adj = g.adjacency(EDGE_IMPORTS, &file_ids);
     g.cycles.file = tarjan_scc(&file_ids, &file_adj);
+}
 
-    g.finalize_edges();
-    g.compute_summaries();
-
+fn write_outputs(
+    g: &Graph,
+    root: &Path,
+    out_dir: &Path,
+    disc: &Discovered,
+) -> Result<(PathBuf, PathBuf), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let graph_path = out_dir.join("graph.db");
     g.to_db(&graph_path).map_err(|e| format!("write graph: {e}"))?;
@@ -724,13 +946,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         }
         std::fs::copy(root.join(f), &dest).map_err(|e| format!("copy {f}: {e}"))?;
     }
-
-    Ok(IndexOutcome {
-        seconds: t0.elapsed().as_secs_f64(),
-        graph: g,
-        graph_path,
-        out_dir: out_dir.to_path_buf(),
-    })
+    Ok((graph_path, out_dir.to_path_buf()))
 }
 
 fn resolve_mod_file(file: &str, name: &str, all: &HashSet<String>, path_attr: Option<&str>) -> Option<String> {
