@@ -318,3 +318,78 @@ fn trace_adapt_llvm_cov_and_evidence_uncertainty() {
     assert_eq!(v["observed"], false, "static fallback doc: {v}");
     fs::rename(&bak, &obs_db).unwrap();
 }
+
+#[test]
+fn trace_adapt_go_test_emits_span_events() {
+    let dir = fixture_dir("gotest");
+    fs::write(
+        dir.join("server/util/util_test.go"),
+        "package util\n\nimport \"testing\"\n\nfunc TestDo(t *testing.T) {\n\tif Do() != 1 {\n\t\tt.Fail()\n\t}\n}\n",
+    )
+    .unwrap();
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let input = dir.join("go-test.json");
+    fs::write(
+        &input,
+        concat!(
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"run","Package":"example.com/fixture/server/util","Test":"TestDo"}"#,
+            "\n",
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"output","Package":"example.com/fixture/server/util","Test":"TestDo","Output":"=== RUN   TestDo\n"}"#,
+            "\n",
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"pass","Package":"example.com/fixture/server/util","Test":"TestDo","Elapsed":0.004}"#,
+            "\n",
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"run","Package":"example.com/fixture/server/util","Test":"TestGhost/sub"}"#,
+            "\n",
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"fail","Package":"example.com/fixture/server/util","Test":"TestGhost/sub","Elapsed":0.001}"#,
+            "\n",
+            r#"{"Time":"2026-03-04T00:00:00Z","Action":"pass","Package":"example.com/fixture/server/util","Elapsed":0.01}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let out_dir = graph.join("traces");
+    let mut cmd = carto();
+    cmd.args([
+        "trace",
+        "adapt",
+        "go-test",
+        "--graph",
+        graph.join("graph.db").to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--root",
+        dir.to_str().unwrap(),
+    ]);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "adapt go-test: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = stdout_json(&o);
+    assert_eq!(v["tests"], 2, "package-level pass (no Test) ignored: {v}");
+    assert_eq!(v["resolved"], 1);
+    assert!(v["unresolved"][0].as_str().unwrap().contains("TestGhost"));
+    let out_path = out_dir.join(v["out"].as_str().unwrap().rsplit('/').next().unwrap());
+    let lines: Vec<Value> = fs::read_to_string(&out_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["event"], "span_begin");
+    assert_eq!(lines[0]["test_id"], "test:server/util/util_test.go::TestDo");
+    assert_eq!(lines[0]["runtime"], "go-test");
+    assert_eq!(lines[1]["event"], "span_end");
+    assert_eq!(lines[1]["status"], "pass");
+    assert_eq!(lines[1]["t"], 4, "Elapsed seconds become span duration ms");
+    assert_eq!(lines[3]["status"], "fail");
+    assert_eq!(lines[2]["test_id"], Value::Null);
+
+    let g = graph.join("graph.db");
+    let t = out_dir.to_str().unwrap();
+    let o = trace_cmd(&["record", "--graph", g.to_str().unwrap(), "--traces", t, "--check"]);
+    assert_eq!(o.status.code(), Some(0), "unmatched names carry no test_id, so record stays clean: {}", String::from_utf8_lossy(&o.stderr));
+    let o = trace_cmd(&["merge", "--graph", g.to_str().unwrap(), "--traces", t, "--out", graph.join("observed.db").to_str().unwrap(), "--root", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = query(&graph, &["observed", "test:server/util/util_test.go::TestDo", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["executed"], true);
+    assert_eq!(v["spans"][0]["status"], "pass");
+    assert_eq!(v["spans"][0]["duration_ms"], 4, "span duration from go Elapsed: {v}");
+}
