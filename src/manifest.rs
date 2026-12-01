@@ -7,6 +7,8 @@ pub struct Package {
     pub name: String,
     pub dir: String,
     pub declared: Vec<String>,
+    pub dev_declared: Vec<String>,
+    pub build_declared: Vec<String>,
 }
 
 pub struct Workspace {
@@ -24,6 +26,8 @@ struct RawPackage {
     name: String,
     dir: String,
     raw_deps: Vec<(String, Option<String>, bool)>,
+    raw_dev: Vec<(String, Option<String>, bool)>,
+    raw_build: Vec<(String, Option<String>, bool)>,
 }
 
 pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String> {
@@ -67,7 +71,14 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 .ok_or_else(|| format!("{rel}: [package] without name"))?
                 .to_string();
             let mut raw_deps = Vec::new();
+            let mut raw_dev = Vec::new();
+            let mut raw_build = Vec::new();
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let sink = match section {
+                    "dev-dependencies" => &mut raw_dev,
+                    "build-dependencies" => &mut raw_build,
+                    _ => &mut raw_deps,
+                };
                 if let Some(deps) = v.get(section).and_then(|d| d.as_table()) {
                     for (name, spec) in deps {
                         let (path, workspace) = match spec {
@@ -80,7 +91,7 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                             ),
                             _ => (None, false),
                         };
-                        raw_deps.push((name.clone(), path, workspace));
+                        sink.push((name.clone(), path, workspace));
                     }
                 }
             }
@@ -88,6 +99,8 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 name,
                 dir: dir.clone(),
                 raw_deps,
+                raw_dev,
+                raw_build,
             });
         }
     }
@@ -97,10 +110,14 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
         .map(|p| (p.dir.clone(), p.name.clone()))
         .collect();
 
-    let mut packages = Vec::new();
-    for rp in &raw_pkgs {
+    fn resolve_deps(
+        raw: &[(String, Option<String>, bool)],
+        rp_name: &str,
+        dir_to_name: &BTreeMap<String, String>,
+        ws_deps: &HashMap<String, Option<String>>,
+    ) -> Vec<String> {
         let mut declared = Vec::new();
-        for (name, path, workspace) in &rp.raw_deps {
+        for (name, path, workspace) in raw {
             let resolved = if let Some(p) = path {
                 dir_to_name.get(p).cloned()
             } else if *workspace {
@@ -109,16 +126,26 @@ pub fn parse(root: &Path, manifest_paths: &[String]) -> Result<Manifests, String
                 None
             };
             match resolved {
-                Some(dep_name) if dep_name != rp.name => declared.push(format!("package:{dep_name}")),
+                Some(dep_name) if dep_name != rp_name => declared.push(format!("package:{dep_name}")),
                 _ => declared.push(format!("external:{name}")),
             }
         }
         sorted_set(&mut declared);
+        declared
+    }
+
+    let mut packages = Vec::new();
+    for rp in &raw_pkgs {
+        let declared = resolve_deps(&rp.raw_deps, &rp.name, &dir_to_name, &ws_deps);
+        let dev_declared = resolve_deps(&rp.raw_dev, &rp.name, &dir_to_name, &ws_deps);
+        let build_declared = resolve_deps(&rp.raw_build, &rp.name, &dir_to_name, &ws_deps);
         packages.push(Package {
             id: format!("package:{}", rp.name),
             name: rp.name.clone(),
             dir: rp.dir.clone(),
             declared,
+            dev_declared,
+            build_declared,
         });
     }
 

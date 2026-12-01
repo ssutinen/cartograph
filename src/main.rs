@@ -106,6 +106,16 @@ enum Verb {
         max_paths: usize,
     },
     Subgraph { id: String },
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    Stats,
+    Diff { a: PathBuf, b: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -186,6 +196,23 @@ fn run(cli: Cli) -> Result<u8, String> {
                 Verb::Hotspots { top } => query::Verb::Hotspots { top },
                 Verb::Trace { a, b, max_paths } => query::Verb::Trace { a, b, max_paths },
                 Verb::Subgraph { id } => query::Verb::Subgraph { id },
+                Verb::List { kind, package, limit } => query::Verb::List { kind, package, limit },
+                Verb::Stats => query::Verb::Stats,
+                Verb::Diff { .. } => {
+                    let a = match &args.verb { Verb::Diff { a, .. } => a.clone(), _ => unreachable!() };
+                    let b = match &args.verb { Verb::Diff { b, .. } => b.clone(), _ => unreachable!() };
+                    let ga = load_graph(&a)?;
+                    let gb = load_graph(&b)?;
+                    let resp = query::diff(&ga, &gb)?;
+                    if args.json {
+                        print_line(&serde_json::to_string_pretty(&resp.doc.unwrap()).unwrap());
+                    } else {
+                        for item in &resp.items {
+                            print_line(&serde_json::to_string(item).unwrap());
+                        }
+                    }
+                    return Ok(0);
+                }
             };
             let resp = query::execute(&g, &verb)?;
             if resp.items.is_empty() {

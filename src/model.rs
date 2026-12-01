@@ -95,6 +95,10 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_deps: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_deps: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<Vec<String>>,
@@ -120,6 +124,8 @@ impl Node {
             complexity: None,
             package: None,
             declared_deps: None,
+            dev_dependencies: None,
+            build_dependencies: None,
             actual_deps: None,
             drift: None,
             summary: None,

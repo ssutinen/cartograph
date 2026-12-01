@@ -42,7 +42,15 @@ carto query cycles [--min N] [--file]
 carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b>
 carto query subgraph <id>                              # used-subgraph + dead weight
+carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
+carto query stats                                      # one-glance graph overview
+carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges
 ```
+
+Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` and
+`[build-dependencies]` are stored separately (`dev_dependencies` / `build_dependencies`)
+and never counted as drift. `calls` edges are certain within a file; cross-file calls
+resolved through imports are inferred (`reason: "imported-name-match"`).
 
 All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result, `2` error.
 

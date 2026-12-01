@@ -34,7 +34,7 @@ fn fixture_dir(tag: &str) -> PathBuf {
         ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
         (
             "crates/alpha/Cargo.toml",
-            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbeta = { path = \"../beta\" }\n",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbeta = { path = \"../beta\" }\n\n[dev-dependencies]\nproptest = \"1\"\n",
         ),
         (
             "crates/alpha/src/lib.rs",
@@ -241,6 +241,49 @@ fn query_verbs_answer() {
     let o = query(&graph, &["deps", "doc:docs/notes.md"]);
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("\"references\""), "doc references edges: {text}");
+
+    let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let cross = v["edges"].as_array().unwrap().iter().any(|e| {
+        e["to"] == "symbol:crates/alpha/src/util.rs::helper"
+            && e["confidence"] == "inferred"
+            && e["reason"] == "imported-name-match"
+    });
+    assert!(cross, "cross-file call run->helper via import: {:?}", v["edges"]);
+
+    let o = query(&graph, &["node", "package:alpha", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["declared_deps"][0], "package:beta");
+    assert_eq!(v["dev_dependencies"][0], "external:proptest");
+    assert!(v.get("drift").is_none() || v["drift"].is_null(), "dev-deps must not count as drift: {v}");
+
+    let o = query(&graph, &["list", "--kind", "package"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("package:alpha") && text.contains("package:beta"));
+
+    let o = query(&graph, &["list", "--kind", "symbol", "--package", "package:alpha"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("symbol:crates/alpha/src/lib.rs::run"));
+
+    let o = query(&graph, &["stats", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["byKind"]["package"].as_u64().unwrap() == 2);
+    assert!(v["byEdge"]["calls:inferred"].as_u64().unwrap() >= 1, "cross-file calls counted: {v}");
+
+    index(&dir, ".carto-b");
+    let o = query(&graph, &["diff", dir.join(".carto/graph.json").to_str().unwrap(), dir.join(".carto-b/graph.json").to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["counts"]["changedNodes"], 0, "identical trees diff clean: {v}");
+
+    fs::write(dir.join("crates/alpha/src/util.rs"), "pub fn helper() -> u32 {\n    1 + 1\n}\n\n// touched\n").unwrap();
+    index(&dir, ".carto-c");
+    let o = query(&graph, &["diff", dir.join(".carto/graph.json").to_str().unwrap(), dir.join(".carto-c/graph.json").to_str().unwrap(), "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let changed: Vec<&str> = v["changedNodes"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert!(changed.contains(&"file:crates/alpha/src/util.rs"), "util.rs change detected: {changed:?}");
 }
 
 #[test]

@@ -68,6 +68,12 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         n.label = Some(p.name.clone());
         n.path = Some(p.dir.clone());
         n.declared_deps = Some(p.declared.clone());
+        if !p.dev_declared.is_empty() {
+            n.dev_dependencies = Some(p.dev_declared.clone());
+        }
+        if !p.build_declared.is_empty() {
+            n.build_dependencies = Some(p.build_declared.clone());
+        }
         g.add_node(n);
         let parent = pkg_workspace
             .get(&p.id)
@@ -307,6 +313,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         attach_contains(&mut g, &id, &gen.path);
     }
 
+    let mut file_imports: HashMap<String, Vec<String>> = HashMap::new();
     let mut pkg_actual: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut file_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut pkg_externals: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -352,6 +359,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if let Some(tp) = crate_to_pkg.get(&root_seg).or_else(|| {
@@ -370,6 +378,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if !pkg.is_empty()
@@ -386,6 +395,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                             CONF_CERTAIN,
                             None,
                         );
+                        file_imports.entry(f.clone()).or_default().push(target);
                     }
                 }
             } else if pf.symbols.iter().any(|s| s.name == root_seg) {
@@ -435,7 +445,39 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                 candidates.iter().map(|(id, _)| id).collect()
             };
             match filtered.len() {
-                0 => {}
+                0 => {
+                    let no_imports: Vec<String> = Vec::new();
+                    let imports = file_imports.get(f).unwrap_or(&no_imports);
+                    let mut cands: Vec<String> = Vec::new();
+                    for tf in imports {
+                        if let Some(tpf) = parsed.get(tf) {
+                            for s2 in &tpf.symbols {
+                                if s2.kind == "fn"
+                                    && s2.name == call.callee
+                                    && (!call.method || s2.in_impl)
+                                {
+                                    let id = if s2.is_test {
+                                        format!("test:{tf}::{}", s2.qual)
+                                    } else {
+                                        format!("symbol:{tf}::{}", s2.qual)
+                                    };
+                                    if !cands.contains(&id) {
+                                        cands.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for c in cands {
+                        g.add_edge(
+                            &caller_id,
+                            &c,
+                            EDGE_CALLS,
+                            CONF_INFERRED,
+                            Some("imported-name-match"),
+                        );
+                    }
+                }
                 1 if !call.method => {
                     g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
                 }
