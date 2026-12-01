@@ -289,8 +289,9 @@ pub fn emit_calls(
     all_parsed: &BTreeMap<String, ParsedFile>,
     file_imports: &HashMap<String, Vec<String>>,
     file_pkg: &HashMap<String, String>,
-) -> HashMap<String, u64> {
-    let mut unresolved: HashMap<String, u64> = HashMap::new();
+    ws_fn_names: &HashSet<String>,
+) -> HashMap<String, (u64, u64)> {
+    let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
     let mut go_pkg_fns: HashMap<String, HashMap<String, Vec<(String, bool)>>> = HashMap::new();
     for (f, pf) in parsed {
         if !f.ends_with(".go") {
@@ -358,11 +359,15 @@ pub fn emit_calls(
             }
         }
         for call in &pf.calls {
-            let caller_symbol = format!("symbol:{f}::{}", call.caller);
-            let caller_id = if g.nodes.contains_key(&caller_symbol) {
-                caller_symbol
+            let caller_id = if call.caller.is_empty() {
+                format!("file:{f}")
             } else {
-                format!("test:{f}::{}", call.caller)
+                let caller_symbol = format!("symbol:{f}::{}", call.caller);
+                if g.nodes.contains_key(&caller_symbol) {
+                    caller_symbol
+                } else {
+                    format!("test:{f}::{}", call.caller)
+                }
             };
             if !g.nodes.contains_key(&caller_id) {
                 continue;
@@ -378,7 +383,12 @@ pub fn emit_calls(
                             }
                         }
                         if added == 0 {
-                            *unresolved.entry(f.clone()).or_insert(0) += 1;
+                            let e = unresolved.entry(f.clone()).or_insert((0, 0));
+                            if !call.method && ws_fn_names.contains(&call.callee) {
+                                e.0 += 1;
+                            } else {
+                                e.1 += 1;
+                            }
                         }
                         continue;
                     }
@@ -397,7 +407,12 @@ pub fn emit_calls(
                             }
                         }
                         if added == 0 {
-                            *unresolved.entry(f.clone()).or_insert(0) += 1;
+                            let e = unresolved.entry(f.clone()).or_insert((0, 0));
+                            if !call.method && ws_fn_names.contains(&call.callee) {
+                                e.0 += 1;
+                            } else {
+                                e.1 += 1;
+                            }
                         }
                         continue;
                     }
@@ -469,7 +484,12 @@ pub fn emit_calls(
                 }
             }
             if added == 0 {
-                *unresolved.entry(f.clone()).or_insert(0) += 1;
+                let e = unresolved.entry(f.clone()).or_insert((0, 0));
+                if !call.method && ws_fn_names.contains(&call.callee) {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
+                }
             }
         }
     }

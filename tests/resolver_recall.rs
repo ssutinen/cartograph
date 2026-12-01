@@ -145,43 +145,153 @@ fn go_calls_resolve_across_files_in_one_package() {
     assert!(froms.contains(&"test:store/a_test.go::TestSeal"), "bare call from a test file: {froms:?}");
 }
 
-#[test]
-fn unresolved_sites_are_counted_and_reported() {
-    let dir = std::env::temp_dir().join(format!("carto-fixture-unresolved-{}", std::process::id()));
+fn two_crate_fixture(tag: &str, beta_lib: &str, alpha_lib: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-{}-{}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(dir.join(".gitignore"), "/.carto\n").unwrap();
-    fs::write(dir.join(".carto.toml"), "languages = [\"rust\"]\n\n[repo]\nname = \"unres\"\n").unwrap();
-    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"unres\"\nversion = \"0.1.0\"\n").unwrap();
-    fs::write(
-        dir.join("src/main.rs"),
-        "fn main() {\n    known();\n    missing_fn();\n}\n\nfn known() {}\n",
-    )
-    .unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"two\"\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n"),
+        ("crates/alpha/src/lib.rs", alpha_lib),
+        (
+            "crates/beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+        ),
+        ("crates/beta/src/lib.rs", beta_lib),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    dir
+}
+
+#[test]
+fn unresolved_sites_count_only_workspace_misses() {
+    let beta_lib = "pub fn work() {\n    let s = String::new();\n    let _ = s.clone();\n    let v: Vec<u32> = Vec::new();\n    let _ = v.iter().map(|x| x);\n    let _ = s.to_string();\n    let _ = serde_json::to_string(&1);\n    let _ = alpha::missing_fn();\n}\n";
+    let dir = two_crate_fixture("unres", beta_lib, "pub struct Plans;\n");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["node", "file:crates/beta/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "only the workspace path counts: {v}");
+    assert_eq!(v["unresolved_external"].as_u64(), Some(7), "std methods/ctors + external crate are noise: {v}");
+
+    let o = query(&graph, &["deps", "file:crates/beta/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "deps doc carries the count: {v}");
+    assert!(v["unresolved_files"].as_array().unwrap().iter().any(|f| f[0] == "file:crates/beta/src/lib.rs"), "deps lists the file: {v}");
+
+    let o = query(&graph, &["impact", "file:crates/beta/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "impact doc carries the count: {v}");
+
+    let o = query(&graph, &["subgraph", "file:crates/beta/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "subgraph doc carries the count: {v}");
+
+    let o = query(&graph, &["stats", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["unresolvedSites"].as_u64(), Some(1), "stats total: {v}");
+    assert_eq!(v["unresolvedExternalSites"].as_u64(), Some(7), "stats external total: {v}");
+}
+
+#[test]
+fn crate_named_only_in_type_path_counts_as_used() {
+    let beta_lib = "pub struct Cfg {\n    pub plans: Option<alpha::Plans>,\n}\n";
+    let dir = two_crate_fixture("typedep", beta_lib, "pub struct Plans;\n");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["node", "package:beta", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let actual: Vec<&str> = v["actual_deps"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(actual.contains(&"package:alpha"), "type-path names the crate: {actual:?}");
+    assert!(v.get("drift").is_none() || v["drift"].is_null(), "no drift for type-only usage: {v}");
+}
+
+#[test]
+fn reexport_namespace_split_resolves_module_and_value_paths() {
+    let other_lib = "pub mod foo;\npub use foo::foo;\n";
+    let foo_rs = "pub fn foo() -> u32 {\n    1\n}\n\npub fn helper() -> u32 {\n    2\n}\n";
+    let user_lib = "pub fn use_it() -> u32 {\n    other::foo() + other::foo::helper()\n}\n";
+    let dir = std::env::temp_dir().join(format!("carto-fixture-ns-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"ns\"\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\n"),
+        ("crates/other/src/lib.rs", other_lib),
+        ("crates/other/src/foo.rs", foo_rs),
+        (
+            "crates/user/Cargo.toml",
+            "[package]\nname = \"user\"\nversion = \"0.1.0\"\n\n[dependencies]\nother = { path = \"../other\" }\n",
+        ),
+        ("crates/user/src/lib.rs", user_lib),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
     git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
     git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
     git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
     index(&dir, ".carto");
     let graph = dir.join(".carto");
 
-    let o = query(&graph, &["node", "file:src/main.rs", "--json"]);
+    let o = query(&graph, &["deps", "symbol:crates/other/src/foo.rs::foo", "--in", "--type", "calls", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "one unresolvable call site: {v}");
+    let froms: Vec<&str> = v["edges"].as_array().unwrap().iter().map(|e| e["from"].as_str().unwrap()).collect();
+    assert!(froms.contains(&"symbol:crates/user/src/lib.rs::use_it"), "value re-export resolves: {froms:?}");
 
-    let o = query(&graph, &["deps", "file:src/main.rs", "--json"]);
+    let o = query(&graph, &["deps", "symbol:crates/other/src/foo.rs::helper", "--in", "--type", "calls", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert_eq!(v["unresolved_sites"].as_u64(), Some(1), "deps doc carries the count: {v}");
-    assert!(v["unresolved_files"].as_array().unwrap().iter().any(|f| f[0] == "file:src/main.rs"), "deps lists the file: {v}");
+    let froms: Vec<&str> = v["edges"].as_array().unwrap().iter().map(|e| e["from"].as_str().unwrap()).collect();
+    assert!(froms.contains(&"symbol:crates/user/src/lib.rs::use_it"), "module path resolves past the fn re-export: {froms:?}");
+}
 
-    let o = query(&graph, &["impact", "file:src/main.rs", "--json"]);
-    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert!(v["unresolved_sites"].as_u64().unwrap() >= 1, "impact doc carries the count: {v}");
+#[test]
+fn ts_top_level_and_svelte_callback_calls_resolve_to_file() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-ts-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("web/src")).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"typescript\"]\n\n[repo]\nname = \"tsfix\"\n"),
+        ("web/package.json", "{\"name\": \"tsfix-web\", \"private\": true}\n"),
+        (
+            "web/src/engine.ts",
+            "export function ask(q: string): string {\n  return q;\n}\n\nexport function run() {\n  ask(\"in-fn\");\n  onMount(() => ask(\"in-cb\"));\n}\n\nask(\"top-level\");\n",
+        ),
+        (
+            "web/src/comp.svelte",
+            "<script lang=\"ts\">\n  import { ask } from \"./engine\";\n  export function go() {\n    ask(\"svelte-fn\");\n  }\n  onMount(() => ask(\"svelte-top-cb\"));\n</script>\n",
+        ),
+    ];
+    for (path, content) in files {
+        fs::write(dir.join(path), content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
 
-    let o = query(&graph, &["subgraph", "file:src/main.rs", "--json"]);
+    let o = query(&graph, &["deps", "symbol:web/src/engine.ts::ask", "--in", "--type", "calls", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert!(v["unresolved_sites"].as_u64().unwrap() >= 1, "subgraph doc carries the count: {v}");
-
-    let o = query(&graph, &["stats", "--json"]);
-    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
-    assert_eq!(v["unresolvedSites"].as_u64(), Some(1), "stats total: {v}");
+    let froms: Vec<&str> = v["edges"].as_array().unwrap().iter().map(|e| e["from"].as_str().unwrap()).collect();
+    assert!(froms.contains(&"symbol:web/src/engine.ts::run"), "in-function call: {froms:?}");
+    assert!(froms.contains(&"file:web/src/engine.ts"), "top-level call attributed to the file: {froms:?}");
+    assert!(froms.contains(&"symbol:web/src/comp.svelte::go"), "svelte function call: {froms:?}");
+    assert!(froms.contains(&"file:web/src/comp.svelte"), "svelte top-level callback attributed to the file: {froms:?}");
 }

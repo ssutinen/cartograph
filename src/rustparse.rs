@@ -23,6 +23,7 @@ pub struct ParsedFile {
     pub uses: Vec<UsePath>,
     pub pub_uses: Vec<UsePath>,
     pub calls: Vec<CallSite>,
+    pub path_refs: Vec<Vec<String>>,
     pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     pub field_refs: std::collections::HashMap<String, Vec<String>>,
     pub results: std::collections::HashMap<String, Vec<String>>,
@@ -83,6 +84,7 @@ struct State<'a> {
     uses: Vec<UsePath>,
     pub_uses: Vec<UsePath>,
     calls: Vec<CallSite>,
+    path_refs: Vec<Vec<String>>,
 }
 
 pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
@@ -103,8 +105,10 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         uses: Vec::new(),
         pub_uses: Vec::new(),
         calls: Vec::new(),
+        path_refs: Vec::new(),
     };
     visit(root, &mut st);
+    collect_path_refs(root, src, &mut st.path_refs);
     let complexity = 1 + count_complexity(root, src);
     ParsedFile {
         path: path.to_string(),
@@ -116,6 +120,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         uses: st.uses,
         pub_uses: st.pub_uses,
         calls: st.calls,
+        path_refs: st.path_refs,
         structs: std::collections::HashMap::new(),
         field_refs: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
@@ -124,6 +129,20 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
 
 fn count_complexity(node: Node, src: &[u8]) -> u64 {
     crate::lang::count_complexity(node, src, BRANCH_KINDS, BINARY_KIND)
+}
+
+fn collect_path_refs(node: Node, src: &[u8], out: &mut Vec<Vec<String>>) {
+    if node.kind() == "scoped_identifier" || node.kind() == "scoped_type_identifier" {
+        let segs = collect_path(node, src);
+        if segs.len() >= 2 {
+            out.push(segs);
+        }
+        return;
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        collect_path_refs(ch, src, out);
+    }
 }
 
 fn attr_text(node: Node, src: &[u8]) -> Option<String> {
@@ -168,7 +187,7 @@ fn leading_ident(s: &str) -> String {
 }
 
 fn collect_path(node: Node, src: &[u8]) -> Vec<String> {
-    if node.kind() == "scoped_identifier" {
+    if node.kind() == "scoped_identifier" || node.kind() == "scoped_type_identifier" {
         let mut v = Vec::new();
         if let Some(p) = node.child_by_field_name("path") {
             v.extend(collect_path(p, src));
@@ -301,6 +320,7 @@ fn visit(node: Node, st: &mut State) {
                             uses: Vec::new(),
                             pub_uses: Vec::new(),
                             calls: Vec::new(),
+                            path_refs: Vec::new(),
                         };
                         visit(tree.root_node(), &mut sub);
                         for mut s in sub.symbols {
@@ -316,6 +336,7 @@ fn visit(node: Node, st: &mut State) {
                         st.uses.extend(sub.uses);
                         st.pub_uses.extend(sub.pub_uses);
                         st.calls.extend(sub.calls);
+                        st.path_refs.extend(sub.path_refs);
                     }
                 }
             }
@@ -490,19 +511,18 @@ fn visit(node: Node, st: &mut State) {
                     }
                     _ => (leading_ident(&text(f, st.src)), false, Vec::new()),
                 };
-                if let Some(caller) = st.caller.last() {
-                    if !callee.is_empty() {
-                        st.calls.push(CallSite {
-                            caller: caller.clone(),
-                            callee,
-                            method,
-                            path,
-                            receiver: String::new(),
-                            self_var: String::new(),
-                            self_ty: String::new(),
-                            base_ty: String::new(),
-                        });
-                    }
+                if !callee.is_empty() {
+                    let caller = st.caller.last().cloned().unwrap_or_default();
+                    st.calls.push(CallSite {
+                        caller,
+                        callee,
+                        method,
+                        path,
+                        receiver: String::new(),
+                        self_var: String::new(),
+                        self_ty: String::new(),
+                        base_ty: String::new(),
+                    });
                 }
             }
         }

@@ -38,7 +38,9 @@ struct ModuleMaps {
     mod_node_of_file: HashMap<String, String>,
     pkg_root_file: HashMap<String, String>,
     crate_to_pkg: HashMap<String, String>,
-    reexports: HashMap<(String, String), Vec<String>>,
+    mod_reexports: HashMap<(String, String), String>,
+    val_reexports: HashMap<(String, String), (String, String)>,
+    reexport_warnings: Vec<String>,
 }
 
 struct ImportMaps {
@@ -105,16 +107,32 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         &modules.module_file,
         &modules.pkg_root_file,
     );
-    let mut unresolved = link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports);
+    let ws_fn_names: HashSet<String> = sources
+        .all
+        .values()
+        .flat_map(|pf| pf.symbols.iter().filter(|s| s.kind == "fn").map(|s| s.name.clone()))
+        .collect();
+    let mut unresolved = link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports, &ws_fn_names);
     let rust_file_imports = imports.file_imports.clone();
-    for (f, c) in add_call_edges(&mut g, &sources.rust, &rust_file_imports, &file_pkg, &modules, &mut imports) {
-        *unresolved.entry(f).or_insert(0) += c;
+    for (f, c) in add_call_edges(&mut g, &sources.rust, &rust_file_imports, &file_pkg, &modules, &mut imports, &ws_fn_names) {
+        let e = unresolved.entry(f).or_insert((0, 0));
+        e.0 += c.0;
+        e.1 += c.1;
     }
     add_test_edges(&mut g, &sources.rust);
     add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust)?;
-    for (f, c) in &unresolved {
+    for (f, (u, x)) in &unresolved {
         if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
-            n.extra.insert("unresolved_sites".to_string(), json!(c));
+            n.extra.insert("unresolved_sites".to_string(), json!(u));
+            n.extra.insert("unresolved_external".to_string(), json!(x));
+        }
+    }
+    if !modules.reexport_warnings.is_empty() {
+        for w in &modules.reexport_warnings {
+            eprintln!("carto: warning: {w}");
+        }
+        if let Some(n) = g.nodes.get_mut(&repo_id) {
+            n.extra.insert("reexport_chain_warnings".to_string(), json!(modules.reexport_warnings));
         }
     }
 
@@ -286,6 +304,7 @@ fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String
             uses: v.uses.clone(),
             pub_uses: Vec::new(),
             calls: v.calls.clone(),
+            path_refs: Vec::new(),
             structs: v.structs.clone(),
             field_refs: v.field_refs.clone(),
             results: v.results.clone(),
@@ -373,7 +392,7 @@ fn resolve_modules(
             break;
         }
     }
-    let mut reexports: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut raw_reexports: HashMap<(String, String), Vec<String>> = HashMap::new();
     for (f, pf) in parsed {
         let (pkg, fmp) = file_modpath
             .get(f)
@@ -419,7 +438,37 @@ fn resolve_modules(
             let mut key_parts: Vec<String> =
                 fmp.split("::").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
             key_parts.push(exported);
-            reexports.insert((pkg.clone(), key_parts.join("::")), absolute);
+            raw_reexports.insert((pkg.clone(), key_parts.join("::")), absolute);
+        }
+    }
+    let mut mod_reexports: HashMap<(String, String), String> = HashMap::new();
+    for ((pkg, key), target) in &raw_reexports {
+        let joined = target.join("::");
+        if module_file.contains_key(&(pkg.clone(), joined.clone())) {
+            mod_reexports.insert((pkg.clone(), key.clone()), joined);
+        }
+    }
+    let mut val_reexports: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut reexport_warnings: Vec<String> = Vec::new();
+    for ((pkg, key), target) in &raw_reexports {
+        if mod_reexports.contains_key(&(pkg.clone(), key.clone())) {
+            continue;
+        }
+        let (item, mod_part) = match target.split_last() {
+            Some(x) => x,
+            None => continue,
+        };
+        let resolved = resolve_mod_chain(pkg, mod_part, &module_file, &mod_reexports, &mut reexport_warnings);
+        if let Some(mp) = resolved {
+            if let Some(f) = module_file.get(&(pkg.clone(), mp)) {
+                if let Some(pf) = parsed.get(f) {
+                    let free = pf.symbols.iter().find(|s| s.kind == "fn" && !s.in_impl && s.name == *item);
+                    let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == *item);
+                    if let Some(s) = free.or(any) {
+                        val_reexports.insert((pkg.clone(), key.clone()), (f.clone(), s.qual.clone()));
+                    }
+                }
+            }
         }
     }
     ModuleMaps {
@@ -428,8 +477,49 @@ fn resolve_modules(
         mod_node_of_file,
         pkg_root_file,
         crate_to_pkg,
-        reexports,
+        mod_reexports,
+        val_reexports,
+        reexport_warnings,
     }
+}
+
+fn resolve_mod_chain(
+    pkg: &str,
+    path: &[String],
+    module_file: &HashMap<(String, String), String>,
+    mod_reexports: &HashMap<(String, String), String>,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let mut cur = path.join("::");
+    let mut seen: HashSet<String> = HashSet::new();
+    for _ in 0..16 {
+        if !seen.insert(cur.clone()) {
+            warnings.push(format!("{pkg}::{cur}: re-export module chain cycle"));
+            return None;
+        }
+        if module_file.contains_key(&(pkg.to_string(), cur.clone())) {
+            return Some(cur);
+        }
+        let segs: Vec<&str> = cur.split("::").collect();
+        let mut jumped = false;
+        for i in (1..segs.len()).rev() {
+            let key = segs[..i].join("::");
+            if let Some(t) = mod_reexports.get(&(pkg.to_string(), key)) {
+                cur = if i < segs.len() {
+                    format!("{}::{}", t, segs[i..].join("::"))
+                } else {
+                    t.clone()
+                };
+                jumped = true;
+                break;
+            }
+        }
+        if !jumped {
+            return None;
+        }
+    }
+    warnings.push(format!("{pkg}::{}: re-export module chain exceeded 16 passes", path.join("::")));
+    None
 }
 
 fn churn_of(churn: &HashMap<String, (u64, Option<String>)>, f: &str) -> Option<Churn> {
@@ -627,6 +717,18 @@ fn resolve_rust_imports(
             .get(f)
             .cloned()
             .unwrap_or_else(|| (file_pkg.get(f).cloned().unwrap_or_default(), String::new()));
+        for pr in &pf.path_refs {
+            if let Some(first) = pr.first() {
+                if let Some(tp) = crate_to_pkg
+                    .get(first)
+                    .or_else(|| crate_to_pkg.get(&first.replace('-', "_")))
+                {
+                    if *tp != pkg && !pkg.is_empty() {
+                        pkg_actual.entry(pkg.clone()).or_default().insert(tp.clone());
+                    }
+                }
+            }
+        }
         for u in &pf.uses {
             let mut segs = u.segments.clone();
             if segs.last().map(|s| s == "self").unwrap_or(false) {
@@ -733,7 +835,8 @@ fn link_lang_edges(
     sources: &ParsedSources,
     file_pkg: &HashMap<String, String>,
     imports: &mut ImportMaps,
-) -> HashMap<String, u64> {
+    ws_fn_names: &HashSet<String>,
+) -> HashMap<String, (u64, u64)> {
     let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
     let ts_set: HashSet<String> = inputs.disc.ts.iter().cloned().collect();
     crate::lang::resolve_uses(
@@ -755,7 +858,7 @@ fn link_lang_edges(
             n.extra.insert("external_deps".to_string(), json!(cur));
         }
     }
-    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports, file_pkg)
+    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports, file_pkg, ws_fn_names)
 }
 
 fn add_manifest_dep_edges(g: &mut Graph, manifests: &Manifests) {
@@ -824,87 +927,79 @@ fn resolve_call_path(
     Some((own_pkg.to_string(), rest))
 }
 
-fn resolve_module_item(
-    pkg: &str,
-    path: &[String],
-    parsed: &BTreeMap<String, ParsedFile>,
-    module_file: &HashMap<(String, String), String>,
-    pkg_root_file: &HashMap<String, String>,
-) -> Option<(String, String)> {
-    for i in (1..path.len()).rev() {
-        if let Some(f) = module_file.get(&(pkg.to_string(), path[..i].join("::"))) {
-            if i + 1 != path.len() {
-                return None;
-            }
-            let item = &path[i];
-            if let Some(pf) = parsed.get(f) {
-                let free = pf
-                    .symbols
-                    .iter()
-                    .find(|s| s.kind == "fn" && !s.in_impl && s.name == *item);
-                let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == *item);
-                if let Some(s) = free.or(any) {
-                    return Some((f.clone(), s.qual.clone()));
-                }
-            }
-            return None;
-        }
-    }
-    if path.len() == 1 {
-        if let Some(rf) = pkg_root_file.get(pkg) {
-            if let Some(pf) = parsed.get(rf) {
-                let free = pf.symbols.iter().find(|s| s.kind == "fn" && !s.in_impl && s.name == path[0]);
-                let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == path[0]);
-                if let Some(s) = free.or(any) {
-                    return Some((rf.clone(), s.qual.clone()));
-                }
-            }
-        }
-    }
-    None
-}
-
 fn resolve_crate_item(
     pkg: &str,
     rest: &[String],
     parsed: &BTreeMap<String, ParsedFile>,
     module_file: &HashMap<(String, String), String>,
     pkg_root_file: &HashMap<String, String>,
-    reexports: &HashMap<(String, String), Vec<String>>,
+    mod_reexports: &HashMap<(String, String), String>,
+    val_reexports: &HashMap<(String, String), (String, String)>,
 ) -> Option<(String, String)> {
-    let mut cur: Vec<String> = rest.to_vec();
-    let mut seen: HashSet<Vec<String>> = HashSet::new();
-    for _ in 0..8 {
-        if !seen.insert(cur.clone()) {
-            return None;
+    let first = rest.first()?;
+    if rest.len() == 1 {
+        if let Some(t) = val_reexports.get(&(pkg.to_string(), first.clone())) {
+            return Some(t.clone());
         }
-        let full = cur.join("::");
-        if let Some(target) = reexports.get(&(pkg.to_string(), full.clone())) {
-            if let Some(r) = resolve_module_item(pkg, target, parsed, module_file, pkg_root_file) {
-                return Some(r);
-            }
-        }
-        if let Some(r) = resolve_module_item(pkg, &cur, parsed, module_file, pkg_root_file) {
-            return Some(r);
-        }
-        let mut jumped = false;
-        for i in (1..cur.len()).rev() {
-            if let Some(target) = reexports.get(&(pkg.to_string(), cur[..i].join("::"))) {
-                let mut next = target.clone();
-                next.extend(cur[i..].iter().cloned());
-                if next.len() > rest.len() + 8 {
-                    return None;
+        if let Some(rf) = pkg_root_file.get(pkg) {
+            if let Some(pf) = parsed.get(rf) {
+                let free = pf.symbols.iter().find(|s| s.kind == "fn" && !s.in_impl && s.name == *first);
+                let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == *first);
+                if let Some(s) = free.or(any) {
+                    return Some((rf.clone(), s.qual.clone()));
                 }
-                cur = next;
-                jumped = true;
-                break;
             }
         }
-        if !jumped {
+        return None;
+    }
+    for i in (1..rest.len()).rev() {
+        let prefix = rest[..i].join("::");
+        let mod_path = if module_file.contains_key(&(pkg.to_string(), prefix.clone())) {
+            Some(prefix.clone())
+        } else {
+            mod_reexports.get(&(pkg.to_string(), prefix.clone())).cloned()
+        };
+        let mp = match mod_path {
+            Some(m) => m,
+            None => continue,
+        };
+        let f = match module_file.get(&(pkg.to_string(), mp.clone())) {
+            Some(f) => f.clone(),
+            None => continue,
+        };
+        if i + 1 != rest.len() {
             return None;
         }
+        let item = &rest[i];
+        if let Some(pf) = parsed.get(&f) {
+            let free = pf.symbols.iter().find(|s| s.kind == "fn" && !s.in_impl && s.name == *item);
+            let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == *item);
+            if let Some(s) = free.or(any) {
+                return Some((f.clone(), s.qual.clone()));
+            }
+        }
+        if let Some(t) = val_reexports.get(&(pkg.to_string(), format!("{mp}::{item}"))) {
+            return Some(t.clone());
+        }
+        if let Some(t) = val_reexports.get(&(pkg.to_string(), format!("{prefix}::{item}"))) {
+            return Some(t.clone());
+        }
+        return None;
     }
     None
+}
+
+fn is_workspace_path(path: &[String], crate_to_pkg: &HashMap<String, String>) -> bool {
+    let first = match path.first() {
+        Some(f) => f,
+        None => return false,
+    };
+    if path.len() < 2 {
+        return false;
+    }
+    matches!(first.as_str(), "crate" | "self" | "super")
+        || crate_to_pkg.contains_key(first.as_str())
+        || crate_to_pkg.contains_key(first.replace('-', "_").as_str())
 }
 
 fn add_call_edges(
@@ -914,8 +1009,9 @@ fn add_call_edges(
     file_pkg: &HashMap<String, String>,
     modules: &ModuleMaps,
     imports: &mut ImportMaps,
-) -> HashMap<String, u64> {
-    let mut unresolved: HashMap<String, u64> = HashMap::new();
+    ws_fn_names: &HashSet<String>,
+) -> HashMap<String, (u64, u64)> {
+    let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
     for (f, pf) in parsed {
         let own_pkg = file_pkg.get(f).cloned().unwrap_or_default();
         let fmp = modules
@@ -938,11 +1034,15 @@ fn add_call_edges(
             }
         }
         for call in &pf.calls {
-            let caller_symbol = format!("symbol:{f}::{}", call.caller);
-            let caller_id = if g.nodes.contains_key(&caller_symbol) {
-                caller_symbol
+            let caller_id = if call.caller.is_empty() {
+                format!("file:{f}")
             } else {
-                format!("test:{f}::{}", call.caller)
+                let caller_symbol = format!("symbol:{f}::{}", call.caller);
+                if g.nodes.contains_key(&caller_symbol) {
+                    caller_symbol
+                } else {
+                    format!("test:{f}::{}", call.caller)
+                }
             };
             let mut added = 0usize;
             if !call.method && call.path.len() >= 2 {
@@ -960,7 +1060,8 @@ fn add_call_edges(
                         parsed,
                         &modules.module_file,
                         &modules.pkg_root_file,
-                        &modules.reexports,
+                        &modules.mod_reexports,
+                        &modules.val_reexports,
                     ) {
                         let is_test = parsed
                             .get(&tf)
@@ -1040,7 +1141,14 @@ fn add_call_edges(
                 }
             }
             if added == 0 {
-                *unresolved.entry(f.clone()).or_insert(0) += 1;
+                let entry = unresolved.entry(f.clone()).or_insert((0, 0));
+                if is_workspace_path(&call.path, &modules.crate_to_pkg)
+                    || (!call.method && ws_fn_names.contains(&call.callee))
+                {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
             }
         }
     }
