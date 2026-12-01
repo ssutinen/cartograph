@@ -64,7 +64,7 @@ Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbo
 
 Single versioned JSON document (`formatVersion: 1`).
 
-- **Nodes**: `repo`, `workspace` (cargo/go/npm), `package` (crate / go package / npm package), `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`.
+- **Nodes**: `repo`, `workspace` (cargo/go/npm), `package` (crate / go package / npm package), `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`. The Rust parser also re-parses macro invocation bodies (`cfg_if!`/`cfg_rt!`-style token trees), so feature-gated `mod` declarations and items are indexed; their spans are offset back into the file.
 - **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts` (config + `capabilities.json`), `implements` (contract `implemented_by` globs), `loads` (generated `aliases` mentioned in sources), `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
 - **Metadata**: language, LOC, byte span, signature, symbol kind, per-file churn (commits + last-touch from git log), cyclomatic complexity, declared vs. actual package deps with the delta flagged as `drift`, precomputed per-package summaries, and package/file cycle reports.
 - `contains` is a forest rooted at the repo; packages ship pre-collapsed, and queries on a collapsed node answer at aggregate level.
