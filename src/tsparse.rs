@@ -54,6 +54,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         modules: Vec::new(),
         uses: st.uses,
         calls: st.calls,
+        structs: std::collections::HashMap::new(),
     }
 }
 
@@ -238,7 +239,14 @@ fn visit(node: Node, st: &mut State) {
                 };
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
-                        st.calls.push(CallSite { caller: caller.clone(), callee, method });
+                        st.calls.push(CallSite {
+                            caller: caller.clone(),
+                            callee,
+                            method,
+                            receiver: String::new(),
+                            self_var: String::new(),
+                            self_ty: String::new(),
+                        });
                     }
                 }
             }

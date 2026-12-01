@@ -156,6 +156,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
             modules: Vec::new(),
             uses: v.uses.clone(),
             calls: v.calls.clone(),
+            structs: v.structs.clone(),
         });
     }
 

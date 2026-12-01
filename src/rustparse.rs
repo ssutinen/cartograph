@@ -10,6 +10,7 @@ pub struct ParsedFile {
     pub modules: Vec<ModuleDecl>,
     pub uses: Vec<UsePath>,
     pub calls: Vec<CallSite>,
+    pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,9 @@ pub struct CallSite {
     pub caller: String,
     pub callee: String,
     pub method: bool,
+    pub receiver: String,
+    pub self_var: String,
+    pub self_ty: String,
 }
 
 struct State<'a> {
@@ -91,6 +95,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         modules: st.modules,
         uses: st.uses,
         calls: st.calls,
+        structs: std::collections::HashMap::new(),
     }
 }
 
@@ -475,6 +480,9 @@ fn visit(node: Node, st: &mut State) {
                             caller: caller.clone(),
                             callee,
                             method,
+                            receiver: String::new(),
+                            self_var: String::new(),
+                            self_ty: String::new(),
                         });
                     }
                 }
