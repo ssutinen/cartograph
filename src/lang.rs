@@ -288,7 +288,34 @@ pub fn emit_calls(
     parsed: &BTreeMap<String, ParsedFile>,
     all_parsed: &BTreeMap<String, ParsedFile>,
     file_imports: &HashMap<String, Vec<String>>,
-) {
+    file_pkg: &HashMap<String, String>,
+) -> HashMap<String, u64> {
+    let mut unresolved: HashMap<String, u64> = HashMap::new();
+    let mut go_pkg_fns: HashMap<String, HashMap<String, Vec<(String, bool)>>> = HashMap::new();
+    for (f, pf) in parsed {
+        if !f.ends_with(".go") {
+            continue;
+        }
+        let pkg = file_pkg.get(f).cloned().unwrap_or_default();
+        if pkg.is_empty() {
+            continue;
+        }
+        for s in &pf.symbols {
+            if s.kind == "fn" {
+                let id = if s.is_test {
+                    format!("test:{f}::{}", s.qual)
+                } else {
+                    format!("symbol:{f}::{}", s.qual)
+                };
+                go_pkg_fns
+                    .entry(pkg.clone())
+                    .or_default()
+                    .entry(s.name.clone())
+                    .or_default()
+                    .push((id, s.is_test));
+            }
+        }
+    }
     let mut type_methods: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     let mut structs: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut field_refs: HashMap<String, Vec<String>> = HashMap::new();
@@ -340,13 +367,18 @@ pub fn emit_calls(
             if !g.nodes.contains_key(&caller_id) {
                 continue;
             }
+            let mut added = 0usize;
             if call.method {
                 match resolve_receiver_type(call, &structs) {
                     ReceiverTy::Local(rty) => {
                         if let Some(ids) = type_methods.get(&rty).and_then(|m| m.get(&call.callee)) {
                             for c in ids {
                                 g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("receiver-type-match"));
+                                added += 1;
                             }
+                        }
+                        if added == 0 {
+                            *unresolved.entry(f.clone()).or_insert(0) += 1;
                         }
                         continue;
                     }
@@ -358,10 +390,14 @@ pub fn emit_calls(
                                     if let Some(ids) = by_method.get(name) {
                                         for c in ids {
                                             g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("field-assignment-match"));
+                                            added += 1;
                                         }
                                     }
                                 }
                             }
+                        }
+                        if added == 0 {
+                            *unresolved.entry(f.clone()).or_insert(0) += 1;
                         }
                         continue;
                     }
@@ -377,34 +413,63 @@ pub fn emit_calls(
             };
             match filtered.len() {
                 0 => {
-                    let no_imports: Vec<String> = Vec::new();
-                    let imports = file_imports.get(f).unwrap_or(&no_imports);
-                    let mut cands: Vec<String> = Vec::new();
-                    for tf in imports {
-                        if let Some(tpf) = all_parsed.get(tf) {
-                            for s2 in &tpf.symbols {
-                                if s2.kind == "fn" && s2.name == call.callee {
-                                    let id = format!("symbol:{tf}::{}", s2.qual);
-                                    if !cands.contains(&id) {
-                                        cands.push(id);
+                    if !call.method && f.ends_with(".go") {
+                        let pkg = file_pkg.get(f).cloned().unwrap_or_default();
+                        let is_test_file = f.ends_with("_test.go");
+                        if let Some(byn) = go_pkg_fns.get(&pkg).and_then(|m| m.get(&call.callee)) {
+                            let cands: Vec<&String> =
+                                byn.iter().filter(|(_, t)| is_test_file || !t).map(|(id, _)| id).collect();
+                            match cands.len() {
+                                0 => {}
+                                1 => {
+                                    g.add_edge(&caller_id, cands[0], EDGE_CALLS, CONF_CERTAIN, None);
+                                    added += 1;
+                                }
+                                _ => {
+                                    for c in cands {
+                                        g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("package-name-match"));
+                                        added += 1;
                                     }
                                 }
                             }
                         }
                     }
-                    for c in cands {
-                        g.add_edge(&caller_id, &c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                    if added == 0 {
+                        let no_imports: Vec<String> = Vec::new();
+                        let imports = file_imports.get(f).unwrap_or(&no_imports);
+                        let mut cands: Vec<String> = Vec::new();
+                        for tf in imports {
+                            if let Some(tpf) = all_parsed.get(tf) {
+                                for s2 in &tpf.symbols {
+                                    if s2.kind == "fn" && s2.name == call.callee {
+                                        let id = format!("symbol:{tf}::{}", s2.qual);
+                                        if !cands.contains(&id) {
+                                            cands.push(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for c in &cands {
+                            g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                        }
+                        added += cands.len();
                     }
                 }
                 1 if !call.method => {
                     g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
+                    added += 1;
                 }
                 _ => {
                     let reason = if call.method { "method-name-match" } else { "name-match-ambiguous" };
                     for c in filtered {
                         g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
+                        added += 1;
                     }
                 }
+            }
+            if added == 0 {
+                *unresolved.entry(f.clone()).or_insert(0) += 1;
             }
         }
     }
@@ -455,6 +520,7 @@ pub fn emit_calls(
             }
         }
     }
+    unresolved
 }
 
 pub fn glob_match(pat: &str, name: &str) -> bool {

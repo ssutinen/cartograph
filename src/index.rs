@@ -38,6 +38,7 @@ struct ModuleMaps {
     mod_node_of_file: HashMap<String, String>,
     pkg_root_file: HashMap<String, String>,
     crate_to_pkg: HashMap<String, String>,
+    reexports: HashMap<(String, String), Vec<String>>,
 }
 
 struct ImportMaps {
@@ -94,6 +95,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     add_config_nodes(&mut g, &repo_id, &inputs.cfg);
     crate::lang::add_config_edges(&mut g, &root, &inputs.cfg.contracts, &inputs.cfg.deployables, &inputs.cfg.generated, &inputs.disc.ts)?;
 
+    add_manifest_dep_edges(&mut g, &inputs.manifests);
     let mut imports = resolve_rust_imports(
         &mut g,
         &sources.rust,
@@ -103,10 +105,18 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         &modules.module_file,
         &modules.pkg_root_file,
     );
-    link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports);
-    add_call_edges(&mut g, &sources.rust, &imports.file_imports);
+    let mut unresolved = link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports);
+    let rust_file_imports = imports.file_imports.clone();
+    for (f, c) in add_call_edges(&mut g, &sources.rust, &rust_file_imports, &file_pkg, &modules, &mut imports) {
+        *unresolved.entry(f).or_insert(0) += c;
+    }
     add_test_edges(&mut g, &sources.rust);
     add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust)?;
+    for (f, c) in &unresolved {
+        if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
+            n.extra.insert("unresolved_sites".to_string(), json!(c));
+        }
+    }
 
     compute_package_drift(&mut g, &inputs.manifests, &imports.pkg_actual, &imports.pkg_externals, &imports.file_externals);
     compute_cycles(&mut g, &inputs.manifests, &inputs.disc);
@@ -274,6 +284,7 @@ fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String
             symbols: v.symbols.clone(),
             modules: Vec::new(),
             uses: v.uses.clone(),
+            pub_uses: Vec::new(),
             calls: v.calls.clone(),
             structs: v.structs.clone(),
             field_refs: v.field_refs.clone(),
@@ -362,12 +373,62 @@ fn resolve_modules(
             break;
         }
     }
+    let mut reexports: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (f, pf) in parsed {
+        let (pkg, fmp) = file_modpath
+            .get(f)
+            .cloned()
+            .unwrap_or_else(|| (file_pkg.get(f).cloned().unwrap_or_default(), String::new()));
+        if pkg.is_empty() {
+            continue;
+        }
+        for u in &pf.pub_uses {
+            let segs = &u.segments;
+            let mut i = 0;
+            let mut base: Vec<String> = Vec::new();
+            while i < segs.len() && matches!(segs[i].as_str(), "crate" | "self" | "super") {
+                match segs[i].as_str() {
+                    "crate" => base = Vec::new(),
+                    "self" => {
+                        base = fmp.split("::").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+                    }
+                    _ => {
+                        let mut b: Vec<String> =
+                            fmp.split("::").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+                        b.pop();
+                        base = b;
+                    }
+                }
+                i += 1;
+            }
+            if i < segs.len()
+                && crate_to_pkg
+                    .get(&segs[i])
+                    .or_else(|| crate_to_pkg.get(&segs[i].replace('-', "_")))
+                    .map(|tp| *tp != pkg)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut absolute = base;
+            absolute.extend(segs[i..].iter().cloned());
+            if absolute.is_empty() {
+                continue;
+            }
+            let exported = u.alias.clone().unwrap_or_else(|| absolute.last().unwrap().clone());
+            let mut key_parts: Vec<String> =
+                fmp.split("::").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+            key_parts.push(exported);
+            reexports.insert((pkg.clone(), key_parts.join("::")), absolute);
+        }
+    }
     ModuleMaps {
         module_file,
         file_modpath,
         mod_node_of_file,
         pkg_root_file,
         crate_to_pkg,
+        reexports,
     }
 }
 
@@ -672,7 +733,7 @@ fn link_lang_edges(
     sources: &ParsedSources,
     file_pkg: &HashMap<String, String>,
     imports: &mut ImportMaps,
-) {
+) -> HashMap<String, u64> {
     let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
     let ts_set: HashSet<String> = inputs.disc.ts.iter().cloned().collect();
     crate::lang::resolve_uses(
@@ -694,15 +755,168 @@ fn link_lang_edges(
             n.extra.insert("external_deps".to_string(), json!(cur));
         }
     }
-    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports);
+    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports, file_pkg)
+}
+
+fn add_manifest_dep_edges(g: &mut Graph, manifests: &Manifests) {
+    let all: Vec<&manifest::Package> = manifests
+        .packages
+        .iter()
+        .chain(manifests.go_packages.iter())
+        .chain(manifests.npm_packages.iter())
+        .collect();
+    for p in all {
+        for (deps, kind) in [
+            (&p.declared, EDGE_IMPORTS),
+            (&p.dev_declared, EDGE_DEV_IMPORTS),
+            (&p.build_declared, EDGE_BUILD_IMPORTS),
+        ] {
+            for d in deps {
+                if d.starts_with("package:") && *d != p.id && g.nodes.contains_key(d) {
+                    g.add_edge(&p.id, d, kind, CONF_CERTAIN, None);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_call_path(
+    path: &[String],
+    own_pkg: &str,
+    fmp: &str,
+    crate_to_pkg: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let first = path.first()?;
+    if let Some(tp) = crate_to_pkg
+        .get(first)
+        .or_else(|| crate_to_pkg.get(&first.replace('-', "_")))
+    {
+        return Some((tp.clone(), path[1..].to_vec()));
+    }
+    if own_pkg.is_empty() {
+        return None;
+    }
+    let mut base: Vec<String> = fmp
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let mut rest: Vec<String> = path.to_vec();
+    loop {
+        match rest.first().map(|s| s.as_str()) {
+            Some("crate") => {
+                base = Vec::new();
+                rest.remove(0);
+            }
+            Some("self") => {
+                rest.remove(0);
+            }
+            Some("super") => {
+                base.pop();
+                rest.remove(0);
+            }
+            _ => break,
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    Some((own_pkg.to_string(), rest))
+}
+
+fn resolve_module_item(
+    pkg: &str,
+    path: &[String],
+    parsed: &BTreeMap<String, ParsedFile>,
+    module_file: &HashMap<(String, String), String>,
+    pkg_root_file: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    for i in (1..path.len()).rev() {
+        if let Some(f) = module_file.get(&(pkg.to_string(), path[..i].join("::"))) {
+            if i + 1 != path.len() {
+                return None;
+            }
+            let item = &path[i];
+            if let Some(pf) = parsed.get(f) {
+                let free = pf
+                    .symbols
+                    .iter()
+                    .find(|s| s.kind == "fn" && !s.in_impl && s.name == *item);
+                let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == *item);
+                if let Some(s) = free.or(any) {
+                    return Some((f.clone(), s.qual.clone()));
+                }
+            }
+            return None;
+        }
+    }
+    if path.len() == 1 {
+        if let Some(rf) = pkg_root_file.get(pkg) {
+            if let Some(pf) = parsed.get(rf) {
+                let free = pf.symbols.iter().find(|s| s.kind == "fn" && !s.in_impl && s.name == path[0]);
+                let any = pf.symbols.iter().find(|s| s.kind == "fn" && s.name == path[0]);
+                if let Some(s) = free.or(any) {
+                    return Some((rf.clone(), s.qual.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_crate_item(
+    pkg: &str,
+    rest: &[String],
+    parsed: &BTreeMap<String, ParsedFile>,
+    module_file: &HashMap<(String, String), String>,
+    pkg_root_file: &HashMap<String, String>,
+    reexports: &HashMap<(String, String), Vec<String>>,
+) -> Option<(String, String)> {
+    let mut cur: Vec<String> = rest.to_vec();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    loop {
+        if !seen.insert(cur.clone()) {
+            return None;
+        }
+        let full = cur.join("::");
+        if let Some(target) = reexports.get(&(pkg.to_string(), full.clone())) {
+            return resolve_module_item(pkg, target, parsed, module_file, pkg_root_file);
+        }
+        if let Some(r) = resolve_module_item(pkg, &cur, parsed, module_file, pkg_root_file) {
+            return Some(r);
+        }
+        let mut jumped = false;
+        for i in (1..cur.len()).rev() {
+            if let Some(target) = reexports.get(&(pkg.to_string(), cur[..i].join("::"))) {
+                let mut next = target.clone();
+                next.extend(cur[i..].iter().cloned());
+                cur = next;
+                jumped = true;
+                break;
+            }
+        }
+        if !jumped {
+            return None;
+        }
+    }
 }
 
 fn add_call_edges(
     g: &mut Graph,
     parsed: &BTreeMap<String, ParsedFile>,
     file_imports: &HashMap<String, Vec<String>>,
-) {
+    file_pkg: &HashMap<String, String>,
+    modules: &ModuleMaps,
+    imports: &mut ImportMaps,
+) -> HashMap<String, u64> {
+    let mut unresolved: HashMap<String, u64> = HashMap::new();
     for (f, pf) in parsed {
+        let own_pkg = file_pkg.get(f).cloned().unwrap_or_default();
+        let fmp = modules
+            .file_modpath
+            .get(f)
+            .map(|v| v.1.clone())
+            .unwrap_or_default();
         let mut by_name: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         for s in &pf.symbols {
             if s.kind == "fn" {
@@ -724,63 +938,107 @@ fn add_call_edges(
             } else {
                 format!("test:{f}::{}", call.caller)
             };
-            let empty: Vec<(String, bool)> = Vec::new();
-            let candidates = by_name.get(&call.callee).unwrap_or(&empty);
-            let filtered: Vec<&String> = if call.method {
-                candidates.iter().filter(|(_, m)| *m).map(|(id, _)| id).collect()
-            } else {
-                candidates.iter().map(|(id, _)| id).collect()
-            };
-            match filtered.len() {
-                0 => {
-                    let no_imports: Vec<String> = Vec::new();
-                    let imported = file_imports.get(f).unwrap_or(&no_imports);
-                    let mut cands: Vec<String> = Vec::new();
-                    for tf in imported {
-                        if let Some(tpf) = parsed.get(tf) {
-                            for s2 in &tpf.symbols {
-                                if s2.kind == "fn"
-                                    && s2.name == call.callee
-                                    && (!call.method || s2.in_impl)
-                                {
-                                    let id = if s2.is_test {
-                                        format!("test:{tf}::{}", s2.qual)
-                                    } else {
-                                        format!("symbol:{tf}::{}", s2.qual)
-                                    };
-                                    if !cands.contains(&id) {
-                                        cands.push(id);
+            let mut added = 0usize;
+            if !call.method && call.path.len() >= 2 {
+                if let Some((tp, rest)) = resolve_call_path(&call.path, &own_pkg, &fmp, &modules.crate_to_pkg) {
+                    if tp != own_pkg && !own_pkg.is_empty() {
+                        imports
+                            .pkg_actual
+                            .entry(own_pkg.clone())
+                            .or_default()
+                            .insert(tp.clone());
+                    }
+                    if let Some((tf, qual)) = resolve_crate_item(
+                        &tp,
+                        &rest,
+                        parsed,
+                        &modules.module_file,
+                        &modules.pkg_root_file,
+                        &modules.reexports,
+                    ) {
+                        let is_test = parsed
+                            .get(&tf)
+                            .and_then(|tpf| tpf.symbols.iter().find(|s| s.qual == qual))
+                            .map(|s| s.is_test)
+                            .unwrap_or(false);
+                        let tid = if is_test {
+                            format!("test:{tf}::{qual}")
+                        } else {
+                            format!("symbol:{tf}::{qual}")
+                        };
+                        if g.nodes.contains_key(&tid) {
+                            g.add_edge(&caller_id, &tid, EDGE_CALLS, CONF_CERTAIN, None);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            if added == 0 {
+                let empty: Vec<(String, bool)> = Vec::new();
+                let candidates = by_name.get(&call.callee).unwrap_or(&empty);
+                let filtered: Vec<&String> = if call.method {
+                    candidates.iter().filter(|(_, m)| *m).map(|(id, _)| id).collect()
+                } else {
+                    candidates.iter().map(|(id, _)| id).collect()
+                };
+                match filtered.len() {
+                    0 => {
+                        let no_imports: Vec<String> = Vec::new();
+                        let imported = file_imports.get(f).unwrap_or(&no_imports);
+                        let mut cands: Vec<String> = Vec::new();
+                        for tf in imported {
+                            if let Some(tpf) = parsed.get(tf) {
+                                for s2 in &tpf.symbols {
+                                    if s2.kind == "fn"
+                                        && s2.name == call.callee
+                                        && (!call.method || s2.in_impl)
+                                    {
+                                        let id = if s2.is_test {
+                                            format!("test:{tf}::{}", s2.qual)
+                                        } else {
+                                            format!("symbol:{tf}::{}", s2.qual)
+                                        };
+                                        if !cands.contains(&id) {
+                                            cands.push(id);
+                                        }
                                     }
                                 }
                             }
                         }
+                        for c in &cands {
+                            g.add_edge(
+                                &caller_id,
+                                c,
+                                EDGE_CALLS,
+                                CONF_INFERRED,
+                                Some("imported-name-match"),
+                            );
+                        }
+                        added += cands.len();
                     }
-                    for c in cands {
-                        g.add_edge(
-                            &caller_id,
-                            &c,
-                            EDGE_CALLS,
-                            CONF_INFERRED,
-                            Some("imported-name-match"),
-                        );
+                    1 if !call.method => {
+                        g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
+                        added += 1;
                     }
-                }
-                1 if !call.method => {
-                    g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
-                }
-                _ => {
-                    let reason = if call.method {
-                        "method-name-match"
-                    } else {
-                        "name-match-ambiguous"
-                    };
-                    for c in filtered {
-                        g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
+                    _ => {
+                        let reason = if call.method {
+                            "method-name-match"
+                        } else {
+                            "name-match-ambiguous"
+                        };
+                        for c in filtered {
+                            g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
+                            added += 1;
+                        }
                     }
                 }
             }
+            if added == 0 {
+                *unresolved.entry(f.clone()).or_insert(0) += 1;
+            }
         }
     }
+    unresolved
 }
 
 fn add_test_edges(g: &mut Graph, parsed: &BTreeMap<String, ParsedFile>) {

@@ -1,4 +1,4 @@
-use crate::model::Edge;
+use crate::model::{Edge, KIND_FILE};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -148,7 +148,7 @@ pub(crate) fn unknown_node(db: &Connection, id: &str) -> String {
         .map(|c| {
             let d = levenshtein(&c.to_lowercase(), &id_lc);
             let f = fuzzy(&c.to_lowercase(), &id_lc).unwrap_or(i64::MIN);
-            (d, -f, c)
+            (d, f.saturating_neg(), c)
         })
         .filter(|(d, _, _)| *d <= threshold)
         .collect();
@@ -189,6 +189,37 @@ pub(crate) fn card(db: &Connection, cache: &mut HashMap<String, Value>, id: &str
     let v = card_from_doc(id, node_doc(db, id)?.as_ref());
     cache.insert(id.to_string(), v.clone());
     Ok(v)
+}
+
+pub(crate) fn unresolved_sites(db: &Connection, ids: &[String]) -> Result<u64, String> {
+    let mut total = 0u64;
+    for id in ids {
+        if let Some(doc) = node_doc(db, id)? {
+            if doc.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {
+                if let Some(n) = doc.get("unresolved_sites").and_then(|v| v.as_u64()) {
+                    total += n;
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn unresolved_files(db: &Connection, ids: &[String]) -> Result<Vec<(String, u64)>, String> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(doc) = node_doc(db, id)? {
+            if doc.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {
+                if let Some(n) = doc.get("unresolved_sites").and_then(|v| v.as_u64()) {
+                    if n > 0 {
+                        out.push((id.clone(), n));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 pub(crate) fn tier(kind: &str) -> u8 {
