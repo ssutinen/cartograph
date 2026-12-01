@@ -180,7 +180,7 @@ fn normalize_go_type(ty: &str) -> String {
 
 enum ReceiverTy {
     Local(String),
-    External,
+    External(String),
     Unknown,
 }
 
@@ -198,7 +198,7 @@ fn resolve_receiver_type(
     match parts.len() {
         1 => ReceiverTy::Local(call.self_ty.clone()),
         2 => match structs.get(&call.self_ty).and_then(|fields| fields.get(parts[1])) {
-            Some(t) if t.contains('.') => ReceiverTy::External,
+            Some(t) if t.contains('.') => ReceiverTy::External(parts[1].to_string()),
             Some(t) => ReceiverTy::Local(normalize_go_type(t)),
             None => ReceiverTy::Unknown,
         },
@@ -214,9 +214,18 @@ pub fn emit_calls(
 ) {
     let mut type_methods: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     let mut structs: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut field_refs: HashMap<String, Vec<String>> = HashMap::new();
     for pf in all_parsed.values() {
         for (tn, fields) in &pf.structs {
             structs.entry(tn.clone()).or_default().extend(fields.clone());
+        }
+        for (k, names) in &pf.field_refs {
+            let entry = field_refs.entry(k.clone()).or_default();
+            for n in names {
+                if !entry.contains(n) {
+                    entry.push(n.clone());
+                }
+            }
         }
         for s in &pf.symbols {
             if s.kind == "fn" && s.in_impl {
@@ -264,7 +273,20 @@ pub fn emit_calls(
                         }
                         continue;
                     }
-                    ReceiverTy::External => continue,
+                    ReceiverTy::External(field) => {
+                        if let Some(names) = field_refs.get(&format!("{}.{}", call.self_ty, field)) {
+                            if let Some(by_method) = type_methods.get(&call.self_ty) {
+                                for name in names {
+                                    if let Some(ids) = by_method.get(name) {
+                                        for c in ids {
+                                            g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("field-assignment-match"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     ReceiverTy::Unknown => {}
                 }
             }
@@ -329,16 +351,29 @@ pub fn emit_calls(
                 .strip_prefix("Test")
                 .map(|x| x.to_string())
                 .unwrap_or_else(|| s.name.clone());
-            if let Some(targets) = fns_by_name.get(&base) {
-                for t in targets {
-                    g.add_edge(
-                        &format!("test:{f}::{}", s.qual),
-                        t,
-                        EDGE_TESTS,
-                        CONF_INFERRED,
-                        Some("name-match"),
-                    );
+            let mut targets: Vec<String> = fns_by_name.get(&base).cloned().unwrap_or_default();
+            if targets.is_empty() {
+                let base_lc = base.to_lowercase();
+                let mut best: Option<(&String, &Vec<String>)> = None;
+                for (name, ids) in &fns_by_name {
+                    if name.len() >= 3 && base_lc.starts_with(&name.to_lowercase()) {
+                        if best.map(|(n, _)| name.len() > n.len()).unwrap_or(true) {
+                            best = Some((name, ids));
+                        }
+                    }
                 }
+                if let Some((_, ids)) = best {
+                    targets.extend(ids.clone());
+                }
+            }
+            for t in targets {
+                g.add_edge(
+                    &format!("test:{f}::{}", s.qual),
+                    &t,
+                    EDGE_TESTS,
+                    CONF_INFERRED,
+                    Some("name-match"),
+                );
             }
         }
     }

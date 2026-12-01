@@ -11,6 +11,7 @@ pub struct ParsedFile {
     pub uses: Vec<UsePath>,
     pub calls: Vec<CallSite>,
     pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    pub field_refs: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -96,6 +97,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         uses: st.uses,
         calls: st.calls,
         structs: std::collections::HashMap::new(),
+        field_refs: std::collections::HashMap::new(),
     }
 }
 

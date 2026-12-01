@@ -12,6 +12,7 @@ struct State<'a> {
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
     structs: HashMap<String, HashMap<String, String>>,
+    field_refs: HashMap<String, Vec<String>>,
 }
 
 pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
@@ -31,6 +32,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         uses: Vec::new(),
         calls: Vec::new(),
         structs: HashMap::new(),
+        field_refs: HashMap::new(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -43,6 +45,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         uses: st.uses,
         calls: st.calls,
         structs: st.structs,
+        field_refs: st.field_refs,
     }
 }
 
@@ -120,6 +123,24 @@ fn receiver_info(node: Node, src: &[u8]) -> (String, String) {
         }
     }
     (String::new(), String::new())
+}
+
+fn collect_method_values(node: Node, src: &[u8], self_var: &str, out: &mut Vec<String>) {
+    if node.kind() == "selector_expression" {
+        let operand = node.child_by_field_name("operand").map(|o| text(o, src)).unwrap_or_default();
+        if operand == self_var {
+            if let Some(f) = node.child_by_field_name("field") {
+                let name = text(f, src);
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        collect_method_values(ch, src, self_var, out);
+    }
 }
 
 fn parse_struct_fields(st: &mut State, type_name: &str, ty_node: Node) {
@@ -281,6 +302,35 @@ fn visit(node: Node, st: &mut State) {
                 }
             }
             return;
+        }
+        "assignment_statement" => {
+            fn unwrap<'a>(n: Node<'a>) -> Option<Node<'a>> {
+                if n.kind() == "expression_list" {
+                    n.child(0)
+                } else {
+                    Some(n)
+                }
+            }
+            if let (Some(lhs), Some(rhs)) = (node.child_by_field_name("left").and_then(unwrap), node.child_by_field_name("right")) {
+                if let Some((self_var, self_ty)) = st.recv.last().cloned() {
+                    if !self_ty.is_empty() && lhs.kind() == "selector_expression" {
+                        let operand = lhs.child_by_field_name("operand").map(|o| text(o, st.src)).unwrap_or_default();
+                        if operand == self_var {
+                            if let Some(f) = lhs.child_by_field_name("field") {
+                                let key = format!("{}.{}", self_ty, text(f, st.src));
+                                let mut names = Vec::new();
+                                collect_method_values(rhs, st.src, &self_var, &mut names);
+                                let entry = st.field_refs.entry(key).or_default();
+                                for n in names {
+                                    if !entry.contains(&n) {
+                                        entry.push(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         "call_expression" => {
             if let Some(f) = node.child_by_field_name("function") {
