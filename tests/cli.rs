@@ -342,6 +342,51 @@ fn query_verbs_answer() {
 }
 
 #[test]
+fn query_analysis_verbs_answer() {
+    let dir = fixture_dir("analysis");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["smells", "--min-complexity", "1", "--min-loc", "3", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let smells = v["smells"].as_array().unwrap();
+    assert!(!smells.is_empty(), "fixture must have smells: {v}");
+    assert!(smells.iter().all(|s| s["smell"].as_str().unwrap() == "long-method"
+        || s["smell"].as_str().unwrap() == "god-file"), "smell names: {smells:?}");
+
+    let o = query(&graph, &["coupling", "--top", "20", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let coupling = v["coupling"].as_array().unwrap();
+    let alpha = coupling.iter().find(|c| c["id"] == "package:alpha").expect("package:alpha in coupling");
+    assert_eq!(alpha["fanOut"], 1, "alpha imports beta: {alpha}");
+    assert_eq!(alpha["fanIn"], 1, "beta imports alpha: {alpha}");
+    assert_eq!(alpha["instability"], 0.5, "alpha instability: {alpha}");
+
+    let o = query(&graph, &["cochange", "--min", "1", "--top", "10", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let pairs = v["pairs"].as_array().unwrap();
+    assert!(!pairs.is_empty(), "initial commit touches many files: {v}");
+    assert!(pairs.iter().all(|p| p["commits"].as_u64().unwrap() >= 1));
+
+    let o = query(&graph, &["cochange", "--min", "99", "--json"]);
+    assert_eq!(o.status.code(), Some(1), "no pair with 99 commits -> exit 1");
+
+    let o = query(&graph, &["dupes", "--min-loc", "2", "--threshold", "0.5", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let pairs = v["pairs"].as_array().unwrap();
+    assert!(pairs.iter().any(|p| {
+        let a = p["a"].as_str().unwrap();
+        let b = p["b"].as_str().unwrap();
+        (a.contains("lib.rs::run") && b.contains("lib.rs::go"))
+            || (a.contains("lib.rs::go") && b.contains("lib.rs::run"))
+    }), "run() and go() are near-duplicates: {pairs:?}");
+}
+
+#[test]
 fn golden_snapshot_matches() {
     let dir = fixture_dir("golden");
     index(&dir, ".carto");

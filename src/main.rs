@@ -143,6 +143,32 @@ enum Verb {
     Coverage {
         id: String,
     },
+    Smells {
+        #[arg(long, default_value_t = 20)]
+        min_complexity: u64,
+        #[arg(long, default_value_t = 120)]
+        min_loc: u64,
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Coupling {
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Cochange {
+        #[arg(long, default_value_t = 2)]
+        min: u64,
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Dupes {
+        #[arg(long, default_value_t = 8)]
+        min_loc: u64,
+        #[arg(long, default_value_t = 0.8)]
+        threshold: f64,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     Stats,
     Diff { a: PathBuf, b: PathBuf },
 }
@@ -279,6 +305,32 @@ fn run(cli: Cli) -> Result<u8, String> {
                 }
                 Verb::List { kind, package, limit } => query::Verb::List { kind, package, limit },
                 Verb::Coverage { id } => query::Verb::Coverage { id },
+                Verb::Smells { min_complexity, min_loc, top } => {
+                    query::Verb::Smells { min_complexity, min_loc, top }
+                }
+                Verb::Coupling { top } => query::Verb::Coupling { top },
+                Verb::Cochange { min, top } => query::Verb::Cochange { min, top },
+                Verb::Dupes { min_loc, threshold, limit } => {
+                    let sources = args.sources.clone().unwrap_or_else(|| {
+                        args.graph
+                            .parent()
+                            .map(|p| p.join("sources"))
+                            .unwrap_or_else(|| PathBuf::from(".carto/sources"))
+                    });
+                    let resp = query::dupes(&db, &sources, min_loc, threshold, limit)?;
+                    if resp.items.is_empty() {
+                        return Ok(empty_result("dupes"));
+                    }
+                    if args.json {
+                        let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
+                        print_line(&serde_json::to_string_pretty(&doc).unwrap());
+                    } else {
+                        for item in &resp.items {
+                            print_line(&serde_json::to_string(item).unwrap());
+                        }
+                    }
+                    return Ok(0);
+                }
                 Verb::Stats => query::Verb::Stats,
                 Verb::Diff { .. } => {
                     let a = match &args.verb { Verb::Diff { a, .. } => a.clone(), _ => unreachable!() };
