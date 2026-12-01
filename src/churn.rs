@@ -58,3 +58,39 @@ pub fn churn_map(root: &Path) -> HashMap<String, (u64, Option<String>)> {
     }
     map
 }
+
+pub fn cochange_map(root: &Path) -> Vec<(String, String, u64)> {
+    let mut counts: HashMap<(String, String), u64> = HashMap::new();
+    let out = match run_git(root, &["log", "--no-renames", "--format=%x1e", "--name-only"]) {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let mut files: Vec<String> = Vec::new();
+    let mut tally = |files: &mut Vec<String>| {
+        for i in 0..files.len() {
+            for j in i + 1..files.len() {
+                let pair = if files[i] <= files[j] {
+                    (files[i].clone(), files[j].clone())
+                } else {
+                    (files[j].clone(), files[i].clone())
+                };
+                *counts.entry(pair).or_insert(0) += 1;
+            }
+        }
+        files.clear();
+    };
+    for line in out.lines() {
+        if line.starts_with('\u{1e}') {
+            tally(&mut files);
+        } else if !line.is_empty() {
+            files.push(line.to_string());
+        }
+    }
+    tally(&mut files);
+    let mut v: Vec<(String, String, u64)> = counts
+        .into_iter()
+        .map(|((a, b), c)| (a, b, c))
+        .collect();
+    v.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
+    v
+}
