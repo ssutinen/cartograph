@@ -95,11 +95,9 @@ fn query_verbs_answer() {
     let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     let cross = v["edges"].as_array().unwrap().iter().any(|e| {
-        e["to"] == "symbol:crates/alpha/src/util.rs::helper"
-            && e["confidence"] == "inferred"
-            && e["reason"] == "imported-name-match"
+        e["to"] == "symbol:crates/alpha/src/util.rs::helper" && e["confidence"] == "certain"
     });
-    assert!(cross, "cross-file call run->helper via import: {:?}", v["edges"]);
+    assert!(cross, "cross-file call run->helper resolved certain through `use util::helper`: {:?}", v["edges"]);
 
     let o = query(&graph, &["node", "package:alpha", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();

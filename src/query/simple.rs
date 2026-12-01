@@ -260,6 +260,11 @@ pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
         for e in edge_rows(db, r, "in", &[EDGE_TESTS.to_string()])? {
             test_ids.insert(e.from.clone());
         }
+        for e in edge_rows(db, r, "in", &[EDGE_CALLS.to_string()])? {
+            if e.from.starts_with("test:") {
+                test_ids.insert(e.from.clone());
+            }
+        }
     }
     if let Some(v) = node_doc(db, id)? {
         if v.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {

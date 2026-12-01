@@ -1,5 +1,5 @@
 use crate::lang::{qual, text};
-use crate::rustparse::{CallSite, ParsedFile, Symbol, UsePath};
+use crate::rustparse::{CallSite, ImportBinding, ParsedFile, Symbol, UsePath};
 use tree_sitter::{Node, Parser};
 
 const BRANCH_KINDS: &[&str] = &[
@@ -22,6 +22,7 @@ struct State<'a> {
     symbols: Vec<Symbol>,
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
+    imports: Vec<ImportBinding>,
 }
 
 pub fn extract_svelte_scripts(src: &[u8]) -> Vec<u8> {
@@ -57,6 +58,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         symbols: Vec::new(),
         uses: Vec::new(),
         calls: Vec::new(),
+        imports: Vec::new(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -73,6 +75,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         structs: std::collections::HashMap::new(),
         field_refs: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
+        import_bindings: st.imports,
     }
 }
 
@@ -96,6 +99,22 @@ fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: boo
     );
 }
 
+fn add_test_symbol(st: &mut State, node: Node, name: &str) {
+    crate::lang::add_symbol(
+        &mut st.symbols,
+        &st.scope,
+        st.src,
+        node,
+        "fn",
+        name.to_string(),
+        false,
+        true,
+        SIG_STOP,
+        BRANCH_KINDS,
+        BINARY_KIND,
+    );
+}
+
 fn import_source(node: Node, st: &mut State) {
     if let Some(src_node) = node.child_by_field_name("source") {
         let raw = text(src_node, st.src).trim_matches('"').trim_matches('\'').to_string();
@@ -104,8 +123,72 @@ fn import_source(node: Node, st: &mut State) {
                 segments: raw.split('/').map(|s| s.to_string()).collect(),
                 wildcard: false,
                 alias: None,
-                raw,
+                raw: raw.clone(),
             });
+            let clause = node.child_by_field_name("clause").or_else(|| {
+                let mut c = node.walk();
+                let found = node.children(&mut c).find(|ch| ch.kind() == "import_clause");
+                found
+            });
+            if let Some(clause) = clause {
+                let mut c = clause.walk();
+                for ch in clause.named_children(&mut c) {
+                    match ch.kind() {
+                        "named_imports" => {
+                            let mut c2 = ch.walk();
+                            for spec in ch.named_children(&mut c2) {
+                                if spec.kind() != "import_specifier" {
+                                    continue;
+                                }
+                                let imported = spec
+                                    .child_by_field_name("name")
+                                    .map(|n| text(n, st.src))
+                                    .unwrap_or_default();
+                                let local = spec
+                                    .child_by_field_name("alias")
+                                    .map(|n| text(n, st.src))
+                                    .unwrap_or_else(|| imported.clone());
+                                if !local.is_empty() {
+                                    st.imports.push(ImportBinding {
+                                        local,
+                                        imported: Some(imported),
+                                        namespace: false,
+                                        source: raw.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        "namespace_import" => {
+                            if let Some(alias) = ch
+                                .named_children(&mut ch.walk())
+                                .find(|n| n.kind() == "identifier")
+                            {
+                                let local = text(alias, st.src);
+                                if !local.is_empty() {
+                                    st.imports.push(ImportBinding {
+                                        local,
+                                        imported: None,
+                                        namespace: true,
+                                        source: raw.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        "identifier" => {
+                            let local = text(ch, st.src);
+                            if !local.is_empty() {
+                                st.imports.push(ImportBinding {
+                                    local,
+                                    imported: None,
+                                    namespace: false,
+                                    source: raw.clone(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 }
@@ -164,6 +247,25 @@ fn visit(node: Node, st: &mut State) {
                                 }
                                 st.caller.pop();
                             }
+                        } else if ch.kind() == "public_field_definition" {
+                            if let Some(mn) = ch.child_by_field_name("name") {
+                                if let Some(v) = ch.child_by_field_name("value") {
+                                    let mname = text(mn, st.src);
+                                    let is_fn = v.kind() == "arrow_function" || v.kind() == "function";
+                                    if is_fn {
+                                        let q = qual(&st.scope, &mname);
+                                        add_symbol(st, ch, "fn", mname, true);
+                                        st.caller.push(q);
+                                        let mut c2 = v.walk();
+                                        for x in v.children(&mut c2) {
+                                            visit(x, st);
+                                        }
+                                        st.caller.pop();
+                                    } else {
+                                        visit(v, st);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -184,6 +286,7 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "lexical_declaration" | "variable_declaration" => {
+            let module_level = st.scope.is_empty() && st.caller.is_empty();
             let kind = node.child(0).map(|c| text(c, st.src)).unwrap_or_else(|| "var".to_string());
             let kind = if kind == "const" { "const" } else { "var" };
             let mut c = node.walk();
@@ -191,20 +294,30 @@ fn visit(node: Node, st: &mut State) {
                 if ch.kind() == "variable_declarator" {
                     if let Some(n) = ch.child_by_field_name("name") {
                         let name = text(n, st.src);
-                        let is_fn = ch
-                            .child_by_field_name("value")
+                        let value = ch.child_by_field_name("value");
+                        let is_fn = value
                             .map(|v| v.kind() == "arrow_function" || v.kind() == "function")
                             .unwrap_or(false);
-                        add_symbol(st, ch, if is_fn { "fn" } else { kind }, name, false);
-                        if is_fn {
-                            if let Some(v) = ch.child_by_field_name("value") {
-                                let q = qual(&st.scope, &text(n, st.src));
+                        if module_level {
+                            add_symbol(st, ch, if is_fn { "fn" } else { kind }, name.clone(), false);
+                        }
+                        if is_fn && module_level {
+                            if let Some(v) = value {
+                                let q = qual(&st.scope, &name);
                                 st.caller.push(q);
                                 let mut c2 = v.walk();
                                 for x in v.children(&mut c2) {
                                     visit(x, st);
                                 }
                                 st.caller.pop();
+                            }
+                        } else {
+                            if let Some(v) = value {
+                                visit(v, st);
+                            }
+                            let mut c2 = n.walk();
+                            for x in n.children(&mut c2) {
+                                visit(x, st);
                             }
                         }
                     }
@@ -214,10 +327,10 @@ fn visit(node: Node, st: &mut State) {
         }
         "call_expression" => {
             if let Some(f) = node.child_by_field_name("function") {
-                let (callee, method, path) = match f.kind() {
+                let (callee, method, path, receiver) = match f.kind() {
                     "identifier" => {
                         let c = text(f, st.src);
-                        (c.clone(), false, vec![c])
+                        (c.clone(), false, vec![c], String::new())
                     }
                     "member_expression" => (
                         f.child_by_field_name("property")
@@ -225,21 +338,36 @@ fn visit(node: Node, st: &mut State) {
                             .unwrap_or_default(),
                         true,
                         Vec::new(),
+                        f.child_by_field_name("object")
+                            .map(|x| text(x, st.src))
+                            .unwrap_or_default(),
                     ),
-                    _ => (text(f, st.src), false, Vec::new()),
+                    _ => (text(f, st.src), false, Vec::new(), String::new()),
                 };
                 if !callee.is_empty() {
                     let caller = st.caller.last().cloned().unwrap_or_default();
+                    let is_test_call = !method && (callee == "test" || callee == "it");
                     st.calls.push(CallSite {
                         caller,
                         callee,
                         method,
                         path,
-                        receiver: String::new(),
+                        receiver,
                         self_var: String::new(),
                         self_ty: String::new(),
                         base_ty: String::new(),
+                        reason: None,
                     });
+                    if is_test_call {
+                        if let Some((tname, cb)) = test_callback(node, st.src) {
+                            let q = qual(&st.scope, &tname);
+                            add_test_symbol(st, node, &tname);
+                            st.caller.push(q);
+                            visit(cb, st);
+                            st.caller.pop();
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -248,5 +376,210 @@ fn visit(node: Node, st: &mut State) {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         visit(ch, st);
+    }
+}
+
+fn test_callback<'a>(node: Node<'a>, src: &[u8]) -> Option<(String, Node<'a>)> {
+    let args = node.child_by_field_name("arguments")?;
+    let mut name: Option<String> = None;
+    let mut cb: Option<Node> = None;
+    let mut c = args.walk();
+    for ch in args.named_children(&mut c) {
+        match ch.kind() {
+            "string" => {
+                if name.is_none() {
+                    let raw = text(ch, src);
+                    let t = raw
+                        .trim_start_matches('"')
+                        .trim_start_matches('\'')
+                        .trim_start_matches('`')
+                        .trim_end_matches('"')
+                        .trim_end_matches('\'')
+                        .trim_end_matches('`');
+                    name = Some(t.to_string());
+                }
+            }
+            "arrow_function" | "function" => {
+                if cb.is_none() {
+                    cb = Some(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+    match (name, cb) {
+        (Some(n), Some(c)) if !n.is_empty() => Some((n, c)),
+        _ => None,
+    }
+}
+
+pub fn svelte_markup_calls(src: &[u8]) -> Vec<CallSite> {
+    let s = String::from_utf8_lossy(src);
+    let bytes = s.as_bytes();
+    let mut calls = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        if rest.starts_with("<script") || rest.starts_with("<style") {
+            let close = if rest.starts_with("<script") { "</script>" } else { "</style>" };
+            if let Some(gt) = rest.find('>') {
+                let tag_end = i + gt + 1;
+                if let Some(c) = s[tag_end..].find(close) {
+                    i = tag_end + c + close.len();
+                    continue;
+                }
+            }
+        }
+        if rest.starts_with("<!--") {
+            if let Some(c) = rest.find("-->") {
+                i += c + 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' {
+            if let Some((inner, next)) = extract_braced(&s, i) {
+                collect_markup_expr(&inner, &mut calls);
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    calls
+}
+
+fn extract_braced(s: &str, open: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut str_ch: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = str_ch {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                str_ch = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => str_ch = Some(b),
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((s[open + 1..i].to_string(), i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_top_level(hay: &str, needle: &str) -> Option<usize> {
+    let bytes = hay.as_bytes();
+    let nb = needle.as_bytes();
+    let mut depth = 0usize;
+    let mut str_ch: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = str_ch {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                str_ch = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => str_ch = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {
+                if depth == 0 && i + nb.len() <= bytes.len() && &bytes[i..i + nb.len()] == nb {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn collect_markup_expr(inner: &str, calls: &mut Vec<CallSite>) {
+    let t = inner.trim();
+    if t.is_empty() || t.starts_with('/') || t.starts_with(':') {
+        return;
+    }
+    let expr = if let Some(rest) = t.strip_prefix('#') {
+        let mut parts = rest.trim_start().splitn(2, char::is_whitespace);
+        let kw = parts.next().unwrap_or("");
+        let mut e = parts.next().unwrap_or("").trim().to_string();
+        if kw == "each" || kw == "await" {
+            if let Some(idx) = find_top_level(&e, " as ") {
+                e = e[..idx].trim().to_string();
+            }
+            if kw == "await" {
+                if let Some(idx) = find_top_level(&e, " then ") {
+                    e = e[..idx].trim().to_string();
+                }
+            }
+        }
+        e
+    } else if let Some(rest) = t.strip_prefix('@') {
+        let rest = rest.trim_start();
+        match rest.strip_prefix("const") {
+            Some(r) => match find_top_level(r, "=") {
+                Some(eq) => r[eq + 1..].trim().to_string(),
+                None => return,
+            },
+            None => return,
+        }
+    } else {
+        t.to_string()
+    };
+    if expr.is_empty() {
+        return;
+    }
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+        .expect("tsx grammar loads");
+    if let Some(tree) = parser.parse(expr.as_bytes(), None) {
+        let mut st = State {
+            src: expr.as_bytes(),
+            scope: Vec::new(),
+            caller: Vec::new(),
+            symbols: Vec::new(),
+            uses: Vec::new(),
+            calls: Vec::new(),
+            imports: Vec::new(),
+        };
+        visit(tree.root_node(), &mut st);
+        calls.extend(st.calls);
     }
 }
