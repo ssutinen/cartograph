@@ -401,6 +401,9 @@ fn html_writes_self_contained_bundle() {
     assert!(!html.contains("https://"), "no external https refs");
     assert!(!html.contains("http://"), "no external http refs");
     assert!(!html.contains("<script src"), "no external scripts");
+    for marker in ["btnImpact", "btnSub", "saveView", "viewsList", "computeImpact", "computeSubgraph"] {
+        assert!(html.contains(marker), "v0.4 marker missing: {marker}");
+    }
     assert!(!html.contains("<link "), "no external stylesheets");
 }
 
