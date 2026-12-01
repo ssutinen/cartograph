@@ -43,6 +43,44 @@ struct RawPackage {
 }
 
 pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, String> {
+    let (packages, workspaces) = parse_cargo(root, disc)?;
+    let (go_modules, go_packages) = parse_go(root, disc)?;
+    let (npm_packages, npm_workspace_dirs) = parse_npm(root, disc, &packages, &go_packages)?;
+    Ok(Manifests {
+        workspaces,
+        packages,
+        go_modules,
+        go_packages,
+        npm_packages,
+        npm_workspace_dirs,
+    })
+}
+
+fn resolve_deps(
+    raw: &[(String, Option<String>, bool)],
+    rp_name: &str,
+    dir_to_name: &BTreeMap<String, String>,
+    ws_deps: &HashMap<String, Option<String>>,
+) -> Vec<String> {
+    let mut declared = Vec::new();
+    for (name, path, workspace) in raw {
+        let resolved = if let Some(p) = path {
+            dir_to_name.get(p).cloned()
+        } else if *workspace {
+            ws_deps.get(name).cloned().flatten().and_then(|p| dir_to_name.get(&p).cloned())
+        } else {
+            None
+        };
+        match resolved {
+            Some(dep_name) if dep_name != rp_name => declared.push(format!("package:{dep_name}")),
+            _ => declared.push(format!("external:{name}")),
+        }
+    }
+    sorted_set(&mut declared);
+    declared
+}
+
+fn parse_cargo(root: &Path, disc: &crate::walk::Discovered) -> Result<(Vec<Package>, Vec<Workspace>), String> {
     let manifest_paths = &disc.manifests;
     let mut raw_pkgs: Vec<RawPackage> = Vec::new();
     let mut raw_ws: Vec<(String, Vec<String>)> = Vec::new();
@@ -123,30 +161,6 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
         .map(|p| (p.dir.clone(), p.name.clone()))
         .collect();
 
-    fn resolve_deps(
-        raw: &[(String, Option<String>, bool)],
-        rp_name: &str,
-        dir_to_name: &BTreeMap<String, String>,
-        ws_deps: &HashMap<String, Option<String>>,
-    ) -> Vec<String> {
-        let mut declared = Vec::new();
-        for (name, path, workspace) in raw {
-            let resolved = if let Some(p) = path {
-                dir_to_name.get(p).cloned()
-            } else if *workspace {
-                ws_deps.get(name).cloned().flatten().and_then(|p| dir_to_name.get(&p).cloned())
-            } else {
-                None
-            };
-            match resolved {
-                Some(dep_name) if dep_name != rp_name => declared.push(format!("package:{dep_name}")),
-                _ => declared.push(format!("external:{name}")),
-            }
-        }
-        sorted_set(&mut declared);
-        declared
-    }
-
     let mut packages = Vec::new();
     for rp in &raw_pkgs {
         let declared = resolve_deps(&rp.raw_deps, &rp.name, &dir_to_name, &ws_deps);
@@ -163,6 +177,7 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
     }
 
     let mut workspaces = Vec::new();
+
     for (dir, member_dirs) in &raw_ws {
         let members: Vec<String> = member_dirs
             .iter()
@@ -184,6 +199,10 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
     workspaces.sort_by(|a, b| a.id.cmp(&b.id));
     packages.sort_by(|a, b| a.id.cmp(&b.id));
 
+    Ok((packages, workspaces))
+}
+
+fn parse_go(root: &Path, disc: &crate::walk::Discovered) -> Result<(Vec<GoModule>, Vec<Package>), String> {
     let mut go_modules: Vec<GoModule> = Vec::new();
     let mut go_packages: Vec<Package> = Vec::new();
     let mut go_pkg_dirs: BTreeMap<String, String> = BTreeMap::new();
@@ -257,6 +276,15 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
     }
     go_packages.sort_by(|a, b| a.id.cmp(&b.id));
 
+    Ok((go_modules, go_packages))
+}
+
+fn parse_npm(
+    root: &Path,
+    disc: &crate::walk::Discovered,
+    cargo_packages: &[Package],
+    go_packages: &[Package],
+) -> Result<(Vec<Package>, Vec<String>), String> {
     let mut npm_packages: Vec<Package> = Vec::new();
     let mut npm_workspace_dirs: Vec<String> = Vec::new();
     for pj in &disc.npm {
@@ -274,7 +302,7 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
         }
         sorted_set(&mut declared);
         let mut id = format!("package:{name}");
-        if packages.iter().any(|p| p.id == id) || go_packages.iter().any(|p| p.id == id) {
+        if cargo_packages.iter().any(|p| p.id == id) || go_packages.iter().any(|p| p.id == id) {
             id = format!("package:npm:{name}");
         }
         npm_packages.push(Package {
@@ -291,14 +319,7 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
     }
     npm_packages.sort_by(|a, b| a.id.cmp(&b.id));
 
-    Ok(Manifests {
-        workspaces,
-        packages,
-        go_modules,
-        go_packages,
-        npm_packages,
-        npm_workspace_dirs,
-    })
+    Ok((npm_packages, npm_workspace_dirs))
 }
 
 fn expand_glob(root: &Path, base_dir: &str, pattern: &str) -> Vec<String> {

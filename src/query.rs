@@ -7,25 +7,111 @@ mod traverse;
 pub use analysis::dupes;
 pub use io::{diff, grep, source};
 
+use clap::Subcommand;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::path::PathBuf;
 
-#[derive(Debug)]
+#[derive(Debug, Subcommand)]
 pub enum Verb {
     Node { id: String },
-    Deps { id: String, dir: String, types: Vec<String>, depth: usize, external: bool },
-    Search { term: String, kind: Option<String>, limit: usize },
-    Impact { id: String, types: Vec<String>, direction: String },
-    Cycles { min: usize, file: bool },
-    Hotspots { top: usize },
-    Trace { a: String, b: String, max_paths: usize, types: Vec<String> },
-    Subgraph { id: String, types: Vec<String> },
-    List { kind: Option<String>, package: Option<String>, limit: usize },
+    Deps {
+        id: String,
+        #[arg(long = "in")]
+        in_: bool,
+        #[arg(long = "out")]
+        out: bool,
+        #[arg(long = "both")]
+        both: bool,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+        #[arg(long)]
+        external: bool,
+    },
+    Search {
+        term: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Impact {
+        id: String,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+        #[arg(long, default_value = "in")]
+        direction: String,
+    },
+    Cycles {
+        #[arg(long, default_value_t = 2)]
+        min: usize,
+        #[arg(long)]
+        file: bool,
+    },
+    Hotspots {
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    Trace {
+        a: String,
+        b: String,
+        #[arg(long, default_value_t = 10)]
+        max_paths: usize,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+    },
+    Subgraph {
+        id: String,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+    },
+    Source { id: String },
+    Grep {
+        pattern: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
     Coverage { id: String },
-    Smells { min_complexity: u64, min_loc: u64, top: usize },
-    Coupling { top: usize },
-    Cochange { min: u64, top: usize },
+    Smells {
+        #[arg(long, default_value_t = 20)]
+        min_complexity: u64,
+        #[arg(long, default_value_t = 120)]
+        min_loc: u64,
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Coupling {
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Cochange {
+        #[arg(long, default_value_t = 2)]
+        min: u64,
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    Dupes {
+        #[arg(long, default_value_t = 8)]
+        min_loc: u64,
+        #[arg(long, default_value_t = 0.8)]
+        threshold: f64,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     Stats,
+    Diff { a: PathBuf, b: PathBuf },
 }
 
 pub struct Resp {
@@ -45,7 +131,16 @@ impl Resp {
 pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
     match verb {
         Verb::Node { id } => simple::node(db, id),
-        Verb::Deps { id, dir, types, depth, external } => traverse::deps(db, id, dir, types, *depth, *external),
+        Verb::Deps { id, in_, out, both, types, depth, external } => {
+            let dir = if *both || (!in_ && !out) {
+                "both"
+            } else if *in_ {
+                "in"
+            } else {
+                "out"
+            };
+            traverse::deps(db, id, dir, types, *depth, *external)
+        }
         Verb::Search { term, kind, limit } => simple::search(db, term, kind.as_deref(), *limit),
         Verb::Impact { id, types, direction } => traverse::impact(db, id, types, direction),
         Verb::Cycles { min, file } => simple::cycles(db, *min, *file),
@@ -58,5 +153,8 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Coupling { top } => analysis::coupling(db, *top),
         Verb::Cochange { min, top } => analysis::cochange(db, *min, *top),
         Verb::Stats => simple::stats(db),
+        Verb::Source { .. } | Verb::Grep { .. } | Verb::Dupes { .. } | Verb::Diff { .. } => {
+            Err("verb needs the sources dir or two graphs; handled by the CLI layer".to_string())
+        }
     }
 }
