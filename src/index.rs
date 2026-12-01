@@ -874,13 +874,15 @@ fn resolve_crate_item(
 ) -> Option<(String, String)> {
     let mut cur: Vec<String> = rest.to_vec();
     let mut seen: HashSet<Vec<String>> = HashSet::new();
-    loop {
+    for _ in 0..8 {
         if !seen.insert(cur.clone()) {
             return None;
         }
         let full = cur.join("::");
         if let Some(target) = reexports.get(&(pkg.to_string(), full.clone())) {
-            return resolve_module_item(pkg, target, parsed, module_file, pkg_root_file);
+            if let Some(r) = resolve_module_item(pkg, target, parsed, module_file, pkg_root_file) {
+                return Some(r);
+            }
         }
         if let Some(r) = resolve_module_item(pkg, &cur, parsed, module_file, pkg_root_file) {
             return Some(r);
@@ -890,6 +892,9 @@ fn resolve_crate_item(
             if let Some(target) = reexports.get(&(pkg.to_string(), cur[..i].join("::"))) {
                 let mut next = target.clone();
                 next.extend(cur[i..].iter().cloned());
+                if next.len() > rest.len() + 8 {
+                    return None;
+                }
                 cur = next;
                 jumped = true;
                 break;
@@ -899,6 +904,7 @@ fn resolve_crate_item(
             return None;
         }
     }
+    None
 }
 
 fn add_call_edges(
