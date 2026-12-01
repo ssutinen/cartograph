@@ -60,8 +60,12 @@ pub fn add_file_nodes(
         let file_id = format!("file:{f}");
         let pkg = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
         for s in &pf.symbols {
-            let sid = format!("symbol:{f}::{}", s.qual);
-            let mut n = Node::new(&sid, KIND_SYMBOL);
+            let (sid, kind) = if s.is_test {
+                (format!("test:{f}::{}", s.qual), KIND_TEST)
+            } else {
+                (format!("symbol:{f}::{}", s.qual), KIND_SYMBOL)
+            };
+            let mut n = Node::new(&sid, kind);
             n.label = Some(s.name.clone());
             n.path = Some(f.clone());
             n.language = lang_of.get(f).cloned();
@@ -165,23 +169,100 @@ pub fn resolve_ts_import(from_file: &str, raw: &str, ts_files: &HashSet<String>)
     None
 }
 
+fn normalize_go_type(ty: &str) -> String {
+    let t = ty.trim().trim_start_matches('*').trim();
+    t.rsplit('.').next().unwrap_or(t).to_string()
+}
+
+enum ReceiverTy {
+    Local(String),
+    External,
+    Unknown,
+}
+
+fn resolve_receiver_type(
+    call: &crate::rustparse::CallSite,
+    structs: &HashMap<String, HashMap<String, String>>,
+) -> ReceiverTy {
+    if call.self_ty.is_empty() || call.receiver.is_empty() {
+        return ReceiverTy::Unknown;
+    }
+    let parts: Vec<&str> = call.receiver.split('.').collect();
+    if parts.first() != Some(&call.self_var.as_str()) {
+        return ReceiverTy::Unknown;
+    }
+    match parts.len() {
+        1 => ReceiverTy::Local(call.self_ty.clone()),
+        2 => match structs.get(&call.self_ty).and_then(|fields| fields.get(parts[1])) {
+            Some(t) if t.contains('.') => ReceiverTy::External,
+            Some(t) => ReceiverTy::Local(normalize_go_type(t)),
+            None => ReceiverTy::Unknown,
+        },
+        _ => ReceiverTy::Unknown,
+    }
+}
+
 pub fn emit_calls(
     g: &mut Graph,
     parsed: &BTreeMap<String, ParsedFile>,
     all_parsed: &BTreeMap<String, ParsedFile>,
     file_imports: &HashMap<String, Vec<String>>,
 ) {
+    let mut type_methods: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    let mut structs: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for pf in all_parsed.values() {
+        for (tn, fields) in &pf.structs {
+            structs.entry(tn.clone()).or_default().extend(fields.clone());
+        }
+        for s in &pf.symbols {
+            if s.kind == "fn" && s.in_impl {
+                let parts: Vec<&str> = s.qual.split("::").collect();
+                if parts.len() >= 2 {
+                    type_methods
+                        .entry(parts[parts.len() - 2].to_string())
+                        .or_default()
+                        .entry(s.name.clone())
+                        .or_default()
+                        .push(format!("symbol:{}::{}", pf.path, s.qual));
+                }
+            }
+        }
+    }
     for (f, pf) in parsed {
         let mut by_name: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         for s in &pf.symbols {
             if s.kind == "fn" {
-                by_name.entry(s.name.clone()).or_default().push((format!("symbol:{f}::{}", s.qual), s.in_impl));
+                let id = if s.is_test {
+                    format!("test:{f}::{}", s.qual)
+                } else {
+                    format!("symbol:{f}::{}", s.qual)
+                };
+                by_name.entry(s.name.clone()).or_default().push((id, s.in_impl));
             }
         }
         for call in &pf.calls {
-            let caller_id = format!("symbol:{f}::{}", call.caller);
+            let caller_symbol = format!("symbol:{f}::{}", call.caller);
+            let caller_id = if g.nodes.contains_key(&caller_symbol) {
+                caller_symbol
+            } else {
+                format!("test:{f}::{}", call.caller)
+            };
             if !g.nodes.contains_key(&caller_id) {
                 continue;
+            }
+            if call.method {
+                match resolve_receiver_type(call, &structs) {
+                    ReceiverTy::Local(rty) => {
+                        if let Some(ids) = type_methods.get(&rty).and_then(|m| m.get(&call.callee)) {
+                            for c in ids {
+                                g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("receiver-type-match"));
+                            }
+                        }
+                        continue;
+                    }
+                    ReceiverTy::External => continue,
+                    ReceiverTy::Unknown => {}
+                }
             }
             let empty: Vec<(String, bool)> = Vec::new();
             let candidates = by_name.get(&call.callee).unwrap_or(&empty);
@@ -219,6 +300,40 @@ pub fn emit_calls(
                     for c in filtered {
                         g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
                     }
+                }
+            }
+        }
+    }
+    let mut fns_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    for (f, pf) in parsed {
+        for s in &pf.symbols {
+            if s.kind == "fn" && !s.is_test {
+                fns_by_name
+                    .entry(s.name.clone())
+                    .or_default()
+                    .push(format!("symbol:{f}::{}", s.qual));
+            }
+        }
+    }
+    for (f, pf) in parsed {
+        for s in &pf.symbols {
+            if !s.is_test {
+                continue;
+            }
+            let base = s
+                .name
+                .strip_prefix("Test")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| s.name.clone());
+            if let Some(targets) = fns_by_name.get(&base) {
+                for t in targets {
+                    g.add_edge(
+                        &format!("test:{f}::{}", s.qual),
+                        t,
+                        EDGE_TESTS,
+                        CONF_INFERRED,
+                        Some("name-match"),
+                    );
                 }
             }
         }

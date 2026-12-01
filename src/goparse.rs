@@ -1,13 +1,17 @@
 use crate::rustparse::{CallSite, ParsedFile, Symbol, UsePath};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 struct State<'a> {
     src: &'a [u8],
+    src_path: &'a str,
     scope: Vec<String>,
     caller: Vec<String>,
+    recv: Vec<(String, String)>,
     symbols: Vec<Symbol>,
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
+    structs: HashMap<String, HashMap<String, String>>,
 }
 
 pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
@@ -19,11 +23,14 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
     let root = tree.root_node();
     let mut st = State {
         src,
+        src_path: path,
         scope: Vec::new(),
         caller: Vec::new(),
+        recv: Vec::new(),
         symbols: Vec::new(),
         uses: Vec::new(),
         calls: Vec::new(),
+        structs: HashMap::new(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -35,6 +42,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         modules: Vec::new(),
         uses: st.uses,
         calls: st.calls,
+        structs: st.structs,
     }
 }
 
@@ -78,7 +86,7 @@ fn count_complexity(node: Node, src: &[u8]) -> u64 {
     n
 }
 
-fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: bool) {
+fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: bool, is_test: bool) {
     let parent = st.scope.join("::");
     st.symbols.push(Symbol {
         span: (node.start_byte(), node.end_byte()),
@@ -88,26 +96,70 @@ fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: boo
         qual: qual(&st.scope, &name),
         name,
         kind: kind.to_string(),
-        is_test: false,
+        is_test,
         in_impl,
         parent,
     });
 }
 
-fn receiver_type(node: Node, src: &[u8]) -> String {
+fn receiver_info(node: Node, src: &[u8]) -> (String, String) {
     if let Some(recv) = node.child_by_field_name("receiver") {
         let mut c = recv.walk();
         for ch in recv.children(&mut c) {
             if ch.kind() == "parameter_declaration" {
-                if let Some(t) = ch.child_by_field_name("type") {
-                    let tt = text(t, src);
-                    let name = tt.trim_start_matches('*').to_string();
-                    return name;
+                let ty = ch
+                    .child_by_field_name("type")
+                    .map(|t| text(t, src).trim_start_matches('*').to_string())
+                    .unwrap_or_default();
+                let var = ch
+                    .child_by_field_name("name")
+                    .map(|n| text(n, src))
+                    .unwrap_or_default();
+                return (var, ty);
+            }
+        }
+    }
+    (String::new(), String::new())
+}
+
+fn parse_struct_fields(st: &mut State, type_name: &str, ty_node: Node) {
+    if ty_node.kind() != "struct_type" {
+        return;
+    }
+    let fields = st.structs.entry(type_name.to_string()).or_default();
+    let mut c = ty_node.walk();
+    for ch in ty_node.children(&mut c) {
+        let decls: Vec<Node> = if ch.kind() == "field_declaration" {
+            vec![ch]
+        } else if ch.kind() == "field_declaration_list" {
+            let mut c2 = ch.walk();
+            ch.children(&mut c2).filter(|d| d.kind() == "field_declaration").collect()
+        } else {
+            continue;
+        };
+        for d in decls {
+            let ty = d
+                .child_by_field_name("type")
+                .map(|t| text(t, st.src))
+                .unwrap_or_default();
+            if let Some(n) = d.child_by_field_name("name") {
+                match n.kind() {
+                    "identifier" | "field_identifier" => {
+                        fields.insert(text(n, st.src), ty);
+                    }
+                    "name_list" => {
+                        let mut c2 = n.walk();
+                        for id in n.children(&mut c2) {
+                            if id.kind() == "identifier" || id.kind() == "field_identifier" {
+                                fields.insert(text(id, st.src), ty.clone());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    String::new()
 }
 
 fn visit(node: Node, st: &mut State) {
@@ -154,7 +206,8 @@ fn visit(node: Node, st: &mut State) {
             if let Some(n) = node.child_by_field_name("name") {
                 let name = text(n, st.src);
                 let q = qual(&st.scope, &name);
-                add_symbol(st, node, "fn", name, false);
+                let is_test = st.src_path.ends_with("_test.go") && name.starts_with("Test");
+                add_symbol(st, node, "fn", name, false, is_test);
                 st.caller.push(q);
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut c = body.walk();
@@ -167,24 +220,26 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "method_declaration" => {
-            let rtype = receiver_type(node, st.src);
+            let (rvar, rtype) = receiver_info(node, st.src);
             if let Some(n) = node.child_by_field_name("name") {
                 let name = text(n, st.src);
                 if !rtype.is_empty() {
-                    st.scope.push(rtype);
-                    add_symbol(st, node, "fn", name.clone(), true);
+                    st.scope.push(rtype.clone());
+                    add_symbol(st, node, "fn", name.clone(), true, false);
                     let q = qual(&st.scope, &name);
                     st.caller.push(q);
+                    st.recv.push((rvar, rtype));
                     if let Some(body) = node.child_by_field_name("body") {
                         let mut c = body.walk();
                         for ch in body.children(&mut c) {
                             visit(ch, st);
                         }
                     }
+                    st.recv.pop();
                     st.caller.pop();
                     st.scope.pop();
                 } else {
-                    add_symbol(st, node, "fn", name, false);
+                    add_symbol(st, node, "fn", name, false, false);
                 }
             }
             return;
@@ -194,7 +249,11 @@ fn visit(node: Node, st: &mut State) {
             for ch in node.children(&mut c) {
                 if ch.kind() == "type_spec" {
                     if let Some(n) = ch.child_by_field_name("name") {
-                        add_symbol(st, ch, "type", text(n, st.src), false);
+                        let tn = text(n, st.src);
+                        add_symbol(st, ch, "type", tn.clone(), false, false);
+                        if let Some(t) = ch.child_by_field_name("type") {
+                            parse_struct_fields(st, &tn, t);
+                        }
                     }
                 }
             }
@@ -207,13 +266,13 @@ fn visit(node: Node, st: &mut State) {
                 if ch.kind() == "const_spec" || ch.kind() == "var_spec" {
                     match ch.child_by_field_name("name") {
                         Some(n) if n.kind() == "identifier" => {
-                            add_symbol(st, ch, kind, text(n, st.src), false);
+                            add_symbol(st, ch, kind, text(n, st.src), false, false);
                         }
                         Some(n) if n.kind() == "name_list" => {
                             let mut c2 = n.walk();
                             for id in n.children(&mut c2) {
                                 if id.kind() == "identifier" {
-                                    add_symbol(st, ch, kind, text(id, st.src), false);
+                                    add_symbol(st, ch, kind, text(id, st.src), false, false);
                                 }
                             }
                         }
@@ -225,19 +284,30 @@ fn visit(node: Node, st: &mut State) {
         }
         "call_expression" => {
             if let Some(f) = node.child_by_field_name("function") {
-                let (callee, method) = match f.kind() {
-                    "identifier" => (text(f, st.src), false),
+                let (callee, method, receiver) = match f.kind() {
+                    "identifier" => (text(f, st.src), false, String::new()),
                     "selector_expression" => (
                         f.child_by_field_name("field")
                             .map(|x| text(x, st.src))
                             .unwrap_or_default(),
                         true,
+                        f.child_by_field_name("operand")
+                            .map(|x| text(x, st.src))
+                            .unwrap_or_default(),
                     ),
-                    _ => (text(f, st.src), false),
+                    _ => (text(f, st.src), false, String::new()),
                 };
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
-                        st.calls.push(CallSite { caller: caller.clone(), callee, method });
+                        let (self_var, self_ty) = st.recv.last().cloned().unwrap_or_default();
+                        st.calls.push(CallSite {
+                            caller: caller.clone(),
+                            callee,
+                            method,
+                            receiver,
+                            self_var,
+                            self_ty,
+                        });
                     }
                 }
             }

@@ -700,3 +700,61 @@ fn query_ux_suggestions_coverage_external_and_empty() {
     let v: Value = serde_json::from_str(text.trim()).unwrap();
     assert_eq!(v["ok"], true);
 }
+
+#[test]
+fn go_calls_resolve_by_receiver_type_and_go_tests_are_indexed() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-go-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".gitignore"), "/.carto\n").unwrap();
+    fs::write(
+        dir.join(".carto.toml"),
+        "[repo]\nname = \"gofixture\"\nlanguages = [\"go\"]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("go.mod"), "module example.com/mux\n\ngo 1.27\n").unwrap();
+    fs::write(
+        dir.join("mux.go"),
+        "package mux\n\nimport \"sync\"\n\ntype Mux struct {\n\tpool sync.Pool\n\ttree *node\n}\n\ntype node struct{}\n\nfunc (n *node) FindRoute() {}\n\nfunc (mx *Mux) Get(pattern string) {}\n\nfunc (mx *Mux) NotFoundHandler() {}\n\nfunc (mx *Mux) ServeHTTP() {\n\tmx.pool.Get()\n\tmx.NotFoundHandler()\n\tmx.tree.FindRoute()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mux_test.go"),
+        "package mux\n\nfunc TestServeHTTP() {\n\t(&Mux{}).ServeHTTP()\n}\n",
+    )
+    .unwrap();
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+
+    let out = dir.join(".carto");
+    index(&dir, ".carto");
+    let graph = out;
+
+    let o = query(&graph, &["deps", "symbol:mux.go::Mux::ServeHTTP", "--out", "--type", "calls", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "deps: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let edges = v["edges"].as_array().unwrap();
+    let tos: Vec<&str> = edges.iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert!(
+        edges.iter().any(|e| e["to"] == "symbol:mux.go::Mux::NotFoundHandler" && e["reason"] == "receiver-type-match"),
+        "mx.NotFoundHandler() must resolve to Mux::NotFoundHandler: {tos:?}"
+    );
+    assert!(
+        tos.contains(&"symbol:mux.go::node::FindRoute"),
+        "mx.tree.FindRoute() must resolve through struct field type: {tos:?}"
+    );
+    assert!(
+        !tos.contains(&"symbol:mux.go::Mux::Get"),
+        "mx.pool.Get() must not match Mux::Get (field type sync.Pool): {tos:?}"
+    );
+
+    let o = query(&graph, &["list", "--kind", "test"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("test:mux_test.go::TestServeHTTP"), "go test node indexed: {text}");
+
+    let o = query(&graph, &["coverage", "symbol:mux.go::Mux::ServeHTTP", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "coverage: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["count"].as_u64().unwrap() >= 1, "TestServeHTTP covers ServeHTTP: {v}");
+}
