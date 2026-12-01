@@ -178,6 +178,30 @@ fn gap4_svelte_markup_calls_are_read() {
 }
 
 #[test]
+fn gap4_svelte_markup_with_multibyte_text_does_not_panic() {
+    let dir = write_fixture(
+        "gap4mb",
+        &[
+            (".gitignore", "/.carto\n"),
+            (".carto.toml", "languages = [\"typescript\"]\n\n[repo]\nname = \"gap4mb\"\n"),
+            ("web/package.json", "{\"name\": \"gap4mb-web\", \"private\": true}\n"),
+            ("web/src/engine.ts", "export function sync(x: number): number { return x; }\n"),
+            (
+                "web/src/Comp.svelte",
+                "<script lang=\"ts\">\n  import { sync } from \"./engine\";\n</script>\n<p>— em dash and ünïcödé before the tag —</p>\n<button onclick={() => sync(1)}>— {sync(2)} —</button>\n",
+            ),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let callers = callers_of(&graph, "symbol:web/src/engine.ts::sync");
+    assert!(
+        callers.iter().any(|c| c == "file:web/src/Comp.svelte"),
+        "markup calls must survive multibyte text: {callers:?}"
+    );
+}
+
+#[test]
 fn gap8_class_field_arrows_are_symbols() {
     let dir = write_fixture(
         "gap8",
