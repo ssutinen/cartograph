@@ -1,3 +1,4 @@
+use crate::lang::glob_match;
 use crate::model::{normalize_rel, sorted_set};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -298,29 +299,6 @@ pub fn parse(root: &Path, disc: &crate::walk::Discovered) -> Result<Manifests, S
         npm_packages,
         npm_workspace_dirs,
     })
-}
-
-fn glob_match(pat: &str, name: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    fn rec(p: &[char], n: &[char]) -> bool {
-        if p.is_empty() {
-            return n.is_empty();
-        }
-        match p[0] {
-            '*' => {
-                for i in 0..=n.len() {
-                    if rec(&p[1..], &n[i..]) {
-                        return true;
-                    }
-                }
-                false
-            }
-            '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
-            c => !n.is_empty() && n[0] == c && rec(&p[1..], &n[1..]),
-        }
-    }
-    rec(&p, &n)
 }
 
 fn expand_glob(root: &Path, base_dir: &str, pattern: &str) -> Vec<String> {

@@ -1,10 +1,74 @@
 use crate::goparse;
 use crate::model::*;
-use crate::rustparse::{self, ParsedFile};
+use crate::rustparse::{self, ParsedFile, Symbol};
 use crate::tsparse;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use tree_sitter::Node as TsNode;
+
+pub fn text(node: TsNode, src: &[u8]) -> String {
+    node.utf8_text(src).unwrap_or("").to_string()
+}
+
+pub fn qual(scope: &[String], name: &str) -> String {
+    let mut parts = scope.to_vec();
+    parts.push(name.to_string());
+    parts.join("::")
+}
+
+pub fn signature_of(node: TsNode, src: &[u8], stop: &[char]) -> String {
+    let raw = node.utf8_text(src).unwrap_or("");
+    let cut = stop.iter().filter_map(|c| raw.find(*c)).min().unwrap_or(raw.len());
+    let head = &raw[..cut];
+    let collapsed: String = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(240).collect()
+}
+
+pub fn count_complexity(node: TsNode, src: &[u8], branch_kinds: &[&str], binary_kind: &str) -> u64 {
+    let mut n = 0u64;
+    if branch_kinds.contains(&node.kind()) {
+        n += 1;
+    } else if node.kind() == binary_kind {
+        let t = node.utf8_text(src).unwrap_or("");
+        if t.contains("&&") || t.contains("||") {
+            n += 1;
+        }
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        n += count_complexity(ch, src, branch_kinds, binary_kind);
+    }
+    n
+}
+
+pub fn add_symbol(
+    symbols: &mut Vec<Symbol>,
+    scope: &[String],
+    src: &[u8],
+    node: TsNode,
+    kind: &str,
+    name: String,
+    in_impl: bool,
+    is_test: bool,
+    stop: &[char],
+    branch_kinds: &[&str],
+    binary_kind: &str,
+) {
+    let parent = scope.join("::");
+    symbols.push(Symbol {
+        span: (node.start_byte(), node.end_byte()),
+        loc: (node.end_position().row - node.start_position().row + 1) as u64,
+        complexity: 1 + count_complexity(node, src, branch_kinds, binary_kind),
+        signature: signature_of(node, src, stop),
+        qual: qual(scope, &name),
+        name,
+        kind: kind.to_string(),
+        is_test,
+        in_impl,
+        parent,
+    });
+}
 
 pub fn parse_all(
     root: &Path,

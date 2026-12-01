@@ -1,5 +1,19 @@
+use crate::lang::{qual, text};
 use crate::rustparse::{CallSite, ParsedFile, Symbol, UsePath};
 use tree_sitter::{Node, Parser};
+
+const BRANCH_KINDS: &[&str] = &[
+    "if_statement",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "case_clause",
+    "conditional_expression",
+    "catch_clause",
+];
+const BINARY_KIND: &str = "binary_expression";
+const SIG_STOP: &[char] = &['{'];
 
 struct State<'a> {
     src: &'a [u8],
@@ -60,56 +74,24 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
     }
 }
 
-fn text(node: Node, src: &[u8]) -> String {
-    node.utf8_text(src).unwrap_or("").to_string()
-}
-
-fn qual(scope: &[String], name: &str) -> String {
-    let mut parts = scope.to_vec();
-    parts.push(name.to_string());
-    parts.join("::")
-}
-
-fn signature_of(node: Node, src: &[u8]) -> String {
-    let raw = node.utf8_text(src).unwrap_or("");
-    let cut = raw.find('{').unwrap_or(raw.len());
-    raw[..cut].split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()
-}
-
 fn count_complexity(node: Node, src: &[u8]) -> u64 {
-    let mut n = 0u64;
-    match node.kind() {
-        "if_statement" | "for_statement" | "for_in_statement" | "while_statement"
-        | "do_statement" | "case_clause" | "conditional_expression" | "catch_clause" => n += 1,
-        "binary_expression" => {
-            let t = node.utf8_text(src).unwrap_or("");
-            if t.contains("&&") || t.contains("||") {
-                n += 1;
-            }
-        }
-        _ => {}
-    }
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        n += count_complexity(ch, src);
-    }
-    n
+    crate::lang::count_complexity(node, src, BRANCH_KINDS, BINARY_KIND)
 }
 
 fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: bool) {
-    let parent = st.scope.join("::");
-    st.symbols.push(Symbol {
-        span: (node.start_byte(), node.end_byte()),
-        loc: (node.end_position().row - node.start_position().row + 1) as u64,
-        complexity: 1 + count_complexity(node, st.src),
-        signature: signature_of(node, st.src),
-        qual: qual(&st.scope, &name),
+    crate::lang::add_symbol(
+        &mut st.symbols,
+        &st.scope,
+        st.src,
+        node,
+        kind,
         name,
-        kind: kind.to_string(),
-        is_test: false,
         in_impl,
-        parent,
-    });
+        false,
+        SIG_STOP,
+        BRANCH_KINDS,
+        BINARY_KIND,
+    );
 }
 
 fn import_source(node: Node, st: &mut State) {
