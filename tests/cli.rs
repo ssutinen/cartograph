@@ -257,3 +257,64 @@ fn golden_snapshot_matches() {
     let golden = fs::read(&golden_path).expect("golden snapshot missing; run with CARTO_UPDATE_GOLDEN=1");
     assert_eq!(produced, golden, "graph.json drifted from golden snapshot");
 }
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let table: Vec<u8> = (0..=255u8).map(|b| {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 255,
+        }
+    }).collect();
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut nbits = 0;
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        let v = table[c as usize];
+        if v == 255 { continue; }
+        buf = (buf << 6) | v as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((buf >> nbits) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn html_writes_self_contained_bundle() {
+    let dir = fixture_dir("html");
+    index(&dir, ".carto");
+    let out = dir.join("dist/index.html");
+    let mut cmd = carto();
+    cmd.args(["html", "--graph"])
+        .arg(dir.join(".carto/graph.json"))
+        .arg("--out")
+        .arg(&out);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "html failed: {}", String::from_utf8_lossy(&o.stderr));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(report["bytes"].as_u64().unwrap() < 15 * 1024 * 1024);
+    assert!(report["sourcesInlined"].as_u64().unwrap() > 0);
+    let html = fs::read_to_string(&out).unwrap();
+    assert!(html.contains("window.__CARTO_PAYLOAD__"));
+    let payload = html.split("window.__CARTO_PAYLOAD__ = ").nth(1).unwrap();
+    let payload = payload.split(";</script>").next().unwrap();
+    let payload: Value = serde_json::from_str(payload).unwrap();
+    let gz = base64_decode(payload["graphGz"].as_str().unwrap());
+    let mut dec = flate2::read::GzDecoder::new(&gz[..]);
+    let mut graph_text = String::new();
+    use std::io::Read;
+    dec.read_to_string(&mut graph_text).unwrap();
+    assert!(graph_text.contains("repo:fixture"), "graph payload embedded");
+    assert!(!html.contains("https://"), "no external https refs");
+    assert!(!html.contains("http://"), "no external http refs");
+    assert!(!html.contains("<script src"), "no external scripts");
+    assert!(!html.contains("<link "), "no external stylesheets");
+}
