@@ -1,10 +1,13 @@
 mod analysis;
 mod common;
+mod evidence;
 mod io;
 mod simple;
 mod traverse;
 
 pub use analysis::{dupes, suggest};
+pub use common::require;
+pub use evidence::{coverage_observed, drift, observed, open_observed_opt};
 pub use io::{diff, grep, source};
 
 use clap::Subcommand;
@@ -83,7 +86,16 @@ pub enum Verb {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
-    Coverage { id: String },
+    Coverage {
+        id: String,
+        #[arg(long)]
+        observed: bool,
+    },
+    Observed { id: String },
+    Drift {
+        #[arg(long)]
+        all: bool,
+    },
     Smells {
         #[arg(long, default_value_t = 20)]
         min_complexity: u64,
@@ -153,7 +165,16 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Trace { a, b, max_paths, types } => traverse::trace(db, a, b, *max_paths, types),
         Verb::Subgraph { id, types } => traverse::subgraph(db, id, types),
         Verb::List { kind, package, limit } => simple::list(db, kind.as_deref(), package.as_deref(), *limit),
-        Verb::Coverage { id } => simple::coverage(db, id),
+        Verb::Coverage { id, observed } => {
+            if *observed {
+                Err("coverage --observed needs the observed db; handled by the CLI layer".to_string())
+            } else {
+                simple::coverage(db, id)
+            }
+        }
+        Verb::Observed { .. } | Verb::Drift { .. } => {
+            Err("verb needs the observed db; handled by the CLI layer".to_string())
+        }
         Verb::Smells { min_complexity, min_loc, top } => analysis::smells(db, *min_complexity, *min_loc, *top),
         Verb::Coupling { top } => analysis::coupling(db, *top),
         Verb::Cochange { min, top } => analysis::cochange(db, *min, *top),

@@ -54,7 +54,55 @@ enum Command {
         #[arg(long)]
         sources: Option<PathBuf>,
     },
+    Trace(TraceArgs),
     Version,
+}
+
+#[derive(Args)]
+struct TraceArgs {
+    #[command(subcommand)]
+    cmd: TraceCmd,
+}
+
+#[derive(Subcommand)]
+enum TraceCmd {
+    Record {
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    Merge {
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = ".carto/observed.db")]
+        out: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    Forget {
+        #[arg(long, default_value = ".carto/traces")]
+        traces: PathBuf,
+        #[arg(long)]
+        before: String,
+    },
+    Adapt {
+        runner: String,
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value = ".carto/traces")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -67,6 +115,8 @@ struct QueryArgs {
     json: bool,
     #[arg(long, global = true)]
     sources: Option<PathBuf>,
+    #[arg(long, global = true)]
+    observed_db: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -143,6 +193,12 @@ fn run(cli: Cli) -> Result<u8, String> {
                     .map(|p| p.join("sources"))
                     .unwrap_or_else(|| PathBuf::from(".carto/sources"))
             });
+            let observed_db = args.observed_db.clone().unwrap_or_else(|| {
+                args.graph
+                    .parent()
+                    .map(|p| p.join("observed.db"))
+                    .unwrap_or_else(|| PathBuf::from(".carto/observed.db"))
+            });
             let resp = match &args.verb {
                 query::Verb::Source { id } => query::source(&db, id, &sources)?,
                 query::Verb::Grep { pattern, path, limit } => {
@@ -156,6 +212,35 @@ fn run(cli: Cli) -> Result<u8, String> {
                     let da = load_db(a)?;
                     let db2 = load_db(b)?;
                     query::diff(&da, &db2)?
+                }
+                query::Verb::Observed { id } => match query::open_observed_opt(&observed_db) {
+                    Some(obs) => query::observed(&db, &obs, id)?,
+                    None => {
+                        query::require(&db, id)?;
+                        let doc = serde_json::json!({
+                            "id": id,
+                            "executed": false,
+                            "hits": 0,
+                            "edges_out": [],
+                            "edges_in": [],
+                            "spans": [],
+                            "provenance": serde_json::Value::Null,
+                            "note": "no observed.db present (run `carto trace merge` first); evidence layer is additive",
+                        });
+                        query::Resp::one(doc)
+                    }
+                },
+                query::Verb::Drift { all } => match query::open_observed_opt(&observed_db) {
+                    Some(obs) => query::drift(&db, &args.graph, &obs, *all)?,
+                    None => query::Resp::one(serde_json::json!({
+                        "scope": {"sessions": 0, "label": "no observed.db present (run `carto trace merge` first)"},
+                        "possible_not_observed": {"count": 0, "items": []},
+                        "observed_not_provable": {"count": 0, "items": []},
+                        "stale_evidence": {"count": 0, "items": []},
+                    })),
+                },
+                query::Verb::Coverage { id, observed } if *observed => {
+                    query::coverage_observed(&db, query::open_observed_opt(&observed_db).as_ref(), id)?
                 }
                 _ => query::execute(&db, &args.verb)?,
             };
@@ -193,6 +278,48 @@ fn run(cli: Cli) -> Result<u8, String> {
             print_line(&report.to_string());
             Ok(0)
         }
+        Command::Trace(args) => match args.cmd {
+            TraceCmd::Record {
+                graph,
+                traces,
+                root,
+                check,
+            } => {
+                let cfg = config::load(&root)?;
+                let (report, findings) = carto::trace::record(&graph, &traces, &cfg)?;
+                print_line(&report.to_string());
+                Ok(if check && findings > 0 { 1 } else { 0 })
+            }
+            TraceCmd::Merge {
+                graph,
+                traces,
+                session,
+                out,
+                root,
+            } => {
+                let report = carto::trace::merge(&graph, &traces, session.as_deref(), &out, &root)?;
+                print_line(&report.to_string());
+                Ok(0)
+            }
+            TraceCmd::Forget { traces, before } => {
+                let report = carto::trace::forget(&traces, &before)?;
+                print_line(&report.to_string());
+                Ok(0)
+            }
+            TraceCmd::Adapt {
+                runner,
+                graph,
+                input,
+                out_dir,
+            } => {
+                if runner != "cargo-test" {
+                    return Err(format!("unknown runner adapter '{runner}' (v1 ships cargo-test only)"));
+                }
+                let report = carto::trace::adapt_cargo_test(&graph, input.as_deref(), &out_dir)?;
+                print_line(&report.to_string());
+                Ok(0)
+            }
+        },
         Command::Version => {
             print_line(&json!({
                 "name": "carto",

@@ -60,7 +60,7 @@ pub(crate) fn node_doc(db: &Connection, id: &str) -> Result<Option<Value>, Strin
     }
 }
 
-pub(crate) fn require(db: &Connection, id: &str) -> Result<(), String> {
+pub fn require(db: &Connection, id: &str) -> Result<(), String> {
     let n: Option<String> = db
         .query_row("SELECT id FROM nodes WHERE id=?1", rusqlite::params![id], |r| r.get(0))
         .optional()

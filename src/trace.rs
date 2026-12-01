@@ -1,0 +1,1059 @@
+use crate::config::CartoConfig;
+use crate::model::{check_format_version, CONF_CERTAIN, CONF_INFERRED};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub const OBSERVED_FORMAT_VERSION: u32 = 1;
+
+pub const EV_SPAN_BEGIN: &str = "span_begin";
+pub const EV_SPAN_END: &str = "span_end";
+pub const EV_CALL: &str = "call";
+pub const EV_READ: &str = "read";
+pub const EV_WRITE: &str = "write";
+pub const EV_INSTANTIATE: &str = "instantiate";
+pub const EV_ERROR: &str = "error";
+pub const EVENT_TYPES: [&str; 7] = [
+    EV_SPAN_BEGIN,
+    EV_SPAN_END,
+    EV_CALL,
+    EV_READ,
+    EV_WRITE,
+    EV_INSTANTIATE,
+    EV_ERROR,
+];
+
+pub const RUNTIME_RUST_TEST: &str = "rust-test";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceEvent {
+    pub t: i64,
+    pub span: String,
+    pub runtime: String,
+    pub event: String,
+    pub confidence: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub test_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+pub fn validate_event(ev: &TraceEvent) -> Result<(), String> {
+    if !EVENT_TYPES.contains(&ev.event.as_str()) {
+        return Err(format!("unknown event type '{}'", ev.event));
+    }
+    match ev.confidence.as_str() {
+        CONF_CERTAIN | CONF_INFERRED => {}
+        other => return Err(format!("confidence must be 'certain' or 'inferred', got '{other}'")),
+    }
+    if ev.confidence == CONF_INFERRED && ev.reason.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err("confidence 'inferred' requires a reason".to_string());
+    }
+    match ev.event.as_str() {
+        EV_SPAN_END => match ev.status.as_deref() {
+            Some("pass") | Some("fail") | Some("skip") => {}
+            other => return Err(format!("span_end requires status pass|fail|skip, got {other:?}")),
+        },
+        EV_CALL => {
+            if ev.from.is_none() || ev.to.is_none() {
+                return Err("call requires from and to".to_string());
+            }
+        }
+        EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR => {
+            if ev.node.is_none() {
+                return Err(format!("{} requires node", ev.event));
+            }
+        }
+        _ => {}
+    }
+    if ev.event == EV_ERROR && ev.message.is_none() {
+        return Err("error requires message".to_string());
+    }
+    for (field, r) in refs_of(ev) {
+        if !r.contains(':') {
+            return Err(format!("{field} must be a node id ('kind:...'), got '{r}'"));
+        }
+    }
+    Ok(())
+}
+
+pub fn refs_of(ev: &TraceEvent) -> Vec<(&'static str, &str)> {
+    let mut out = Vec::new();
+    if let Some(r) = &ev.test_id {
+        out.push(("test_id", r.as_str()));
+    }
+    if let Some(r) = &ev.from {
+        out.push(("from", r.as_str()));
+    }
+    if let Some(r) = &ev.to {
+        out.push(("to", r.as_str()));
+    }
+    if let Some(r) = &ev.node {
+        out.push(("node", r.as_str()));
+    }
+    out
+}
+
+fn redaction_hit(cfg: &CartoConfig, field: &str, value: &str) -> bool {
+    if field == "reason" {
+        return false;
+    }
+    if !value.contains('/') && !value.contains('?') {
+        return false;
+    }
+    !cfg
+        .trace
+        .redaction_allowlist
+        .iter()
+        .any(|p| value.starts_with(p.as_str()))
+}
+
+pub fn trace_files(traces_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !traces_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(traces_dir)
+        .map_err(|e| format!("read {}: {e}", traces_dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "trace").unwrap_or(false))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    fn go(p: &[char], n: &[char]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=n.len()).any(|i| go(&p[1..], &n[i..])),
+            '?' => !n.is_empty() && go(&p[1..], &n[1..]),
+            c => !n.is_empty() && n[0] == c && go(&p[1..], &n[1..]),
+        }
+    }
+    go(&p, &n)
+}
+
+fn graph_node_ids(graph: &Path) -> Result<HashSet<String>, String> {
+    if !graph.exists() {
+        return Err(format!(
+            "read {}: no such file (run `carto index` first)",
+            graph.display()
+        ));
+    }
+    let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
+    check_format_version(&conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM nodes")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let mut ids = HashSet::new();
+    for r in rows {
+        ids.insert(r.map_err(|e| e.to_string())?);
+    }
+    Ok(ids)
+}
+
+struct ParsedFile {
+    events: Vec<(usize, TraceEvent)>,
+    malformed: Vec<Value>,
+    unresolved: Vec<Value>,
+    redaction: Vec<Value>,
+}
+
+fn parse_file(path: &Path, node_ids: &HashSet<String>, cfg: &CartoConfig) -> Result<ParsedFile, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut out = ParsedFile {
+        events: Vec::new(),
+        malformed: Vec::new(),
+        unresolved: Vec::new(),
+        redaction: Vec::new(),
+    };
+    for (i, line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let ev: TraceEvent = match serde_json::from_str(line) {
+            Ok(ev) => ev,
+            Err(e) => {
+                out.malformed.push(json!({"line": line_no, "error": format!("invalid json: {e}")}));
+                continue;
+            }
+        };
+        if let Err(e) = validate_event(&ev) {
+            out.malformed
+                .push(json!({"line": line_no, "event": ev.event, "error": e}));
+            continue;
+        }
+        if !cfg.trace.runners.is_empty() && !cfg.trace.runners.iter().any(|r| r == &ev.runtime) {
+            out.malformed.push(
+                json!({"line": line_no, "event": ev.event, "error": format!("runtime '{}' is not enabled in [trace].runners", ev.runtime)}),
+            );
+            continue;
+        }
+        for (field, r) in refs_of(&ev) {
+            if !node_ids.contains(r) {
+                out.unresolved.push(
+                    json!({"line": line_no, "event": ev.event, "field": field, "ref": r, "confidence": ev.confidence}),
+                );
+            }
+        }
+        for (field, value) in [
+            ("message", ev.message.as_deref()),
+            ("identity", ev.identity.as_deref()),
+            ("reason", ev.reason.as_deref()),
+        ] {
+            if let Some(v) = value {
+                if redaction_hit(cfg, field, v) {
+                    out.redaction
+                        .push(json!({"line": line_no, "event": ev.event, "field": field, "value": v}));
+                }
+            }
+        }
+        out.events.push((line_no, ev));
+    }
+    Ok(out)
+}
+
+pub fn record(graph: &Path, traces_dir: &Path, cfg: &CartoConfig) -> Result<(Value, usize), String> {
+    let node_ids = graph_node_ids(graph)?;
+    let files = trace_files(traces_dir)?;
+    let mut file_reports = Vec::new();
+    let mut t_events = 0u64;
+    let mut t_certain = 0u64;
+    let mut t_inferred = 0u64;
+    let mut t_malformed = 0u64;
+    let mut t_unresolved = 0u64;
+    let mut t_redaction = 0u64;
+    for f in &files {
+        let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let parsed = parse_file(f, &node_ids, cfg)?;
+        let mut by_event: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, ev) in &parsed.events {
+            *by_event.entry(ev.event.clone()).or_default() += 1;
+            if ev.confidence == CONF_CERTAIN {
+                t_certain += 1;
+            } else {
+                t_inferred += 1;
+            }
+        }
+        t_events += parsed.events.len() as u64;
+        t_malformed += parsed.malformed.len() as u64;
+        t_unresolved += parsed.unresolved.len() as u64;
+        t_redaction += parsed.redaction.len() as u64;
+        file_reports.push(json!({
+            "file": name,
+            "events": parsed.events.len(),
+            "byEvent": by_event,
+            "malformed": parsed.malformed,
+            "unresolved": parsed.unresolved,
+            "redaction": parsed.redaction,
+        }));
+    }
+    let totals = json!({
+        "files": files.len(),
+        "events": t_events,
+        "certain": t_certain,
+        "inferred": t_inferred,
+        "malformed": t_malformed,
+        "unresolved": t_unresolved,
+        "redaction": t_redaction,
+    });
+    let findings = t_malformed + t_unresolved + t_redaction;
+    let report = json!({
+        "ok": true,
+        "graph": graph.to_string_lossy(),
+        "traces_dir": traces_dir.to_string_lossy(),
+        "files": file_reports,
+        "totals": totals,
+        "findings": findings,
+        "note": "evidence is scoped to the ingested sessions; unresolved ids are kept, not dropped",
+    });
+    Ok((report, findings as usize))
+}
+
+pub fn open_observed(path: &Path) -> Result<Connection, String> {
+    if !path.exists() {
+        return Err(format!(
+            "read {}: no such file (run `carto trace merge` first)",
+            path.display()
+        ));
+    }
+    let conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key='formatVersion'", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("read formatVersion: {e}"))?;
+    match raw {
+        Some(v) => {
+            let n: u32 = v.parse().map_err(|e| format!("formatVersion: {e}"))?;
+            if n > OBSERVED_FORMAT_VERSION {
+                return Err(format!(
+                    "observed.db formatVersion {n} is newer than this carto supports ({OBSERVED_FORMAT_VERSION}); upgrade carto to read it"
+                ));
+            }
+        }
+        None => return Err(format!("{}: not an observed.db (missing meta.formatVersion)", path.display())),
+    }
+    Ok(conn)
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn head_sha(root: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn create_observed_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS sessions(
+           session_id TEXT PRIMARY KEY,
+           file TEXT NOT NULL,
+           runtime TEXT NOT NULL,
+           sha TEXT,
+           content_hash TEXT NOT NULL,
+           spans INTEGER NOT NULL,
+           events INTEGER NOT NULL,
+           recorded_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS events(
+           session_id TEXT NOT NULL,
+           seq INTEGER NOT NULL,
+           t INTEGER NOT NULL,
+           span TEXT NOT NULL,
+           runtime TEXT NOT NULL,
+           event TEXT NOT NULL,
+           confidence TEXT NOT NULL,
+           reason TEXT,
+           test_id TEXT,
+           status TEXT,
+           from_id TEXT,
+           to_id TEXT,
+           node_id TEXT,
+           identity TEXT,
+           message TEXT,
+           PRIMARY KEY(session_id, seq)
+         );
+         CREATE INDEX IF NOT EXISTS idx_events_span ON events(session_id, span);
+         CREATE INDEX IF NOT EXISTS idx_events_node ON events(node_id);
+         CREATE INDEX IF NOT EXISTS idx_events_from ON events(from_id);
+         CREATE INDEX IF NOT EXISTS idx_events_to ON events(to_id);
+         CREATE TABLE IF NOT EXISTS spans(
+           session_id TEXT NOT NULL,
+           span TEXT NOT NULL,
+           test_id TEXT,
+           status TEXT,
+           duration_ms INTEGER,
+           sha TEXT,
+           PRIMARY KEY(session_id, span)
+         );
+         CREATE TABLE IF NOT EXISTS edge_stats(
+           from_id TEXT NOT NULL,
+           to_id TEXT NOT NULL,
+           hits INTEGER NOT NULL,
+           certain_hits INTEGER NOT NULL,
+           inferred_hits INTEGER NOT NULL,
+           sessions INTEGER NOT NULL,
+           first_seen INTEGER NOT NULL,
+           last_seen INTEGER NOT NULL,
+           PRIMARY KEY(from_id, to_id)
+         );
+         CREATE TABLE IF NOT EXISTS node_stats(
+           node_id TEXT PRIMARY KEY,
+           hits INTEGER NOT NULL,
+           executed INTEGER NOT NULL,
+           sessions INTEGER NOT NULL,
+           first_seen INTEGER NOT NULL,
+           last_seen INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS unresolved(
+           ref TEXT NOT NULL,
+           event TEXT NOT NULL,
+           confidence TEXT,
+           count INTEGER NOT NULL,
+           sessions INTEGER NOT NULL,
+           PRIMARY KEY(ref, event)
+         );",
+    )
+    .map_err(|e| format!("create observed schema: {e}"))
+}
+
+fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch("DELETE FROM spans; DELETE FROM edge_stats; DELETE FROM node_stats; DELETE FROM unresolved;")
+        .map_err(|e| e.to_string())?;
+    let recorded: HashMap<String, i64> = {
+        let mut stmt = tx
+            .prepare("SELECT session_id, recorded_at FROM sessions")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut m = HashMap::new();
+        for r in rows {
+            let (s, t) = r.map_err(|e| e.to_string())?;
+            m.insert(s, t);
+        }
+        m
+    };
+    let sha_of: HashMap<String, Option<String>> = {
+        let mut stmt = tx
+            .prepare("SELECT session_id, sha FROM sessions")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut m = HashMap::new();
+        for r in rows {
+            let (s, t) = r.map_err(|e| e.to_string())?;
+            m.insert(s, t);
+        }
+        m
+    };
+    {
+        let mut stmt = tx
+            .prepare("SELECT session_id, seq, t, span, event, confidence, reason, test_id, status, from_id, to_id, node_id FROM events ORDER BY session_id, seq")
+            .map_err(|e| e.to_string())?;
+        #[derive(Default)]
+        struct EdgeAgg {
+            hits: i64,
+            certain: i64,
+            inferred: i64,
+            sessions: HashSet<String>,
+            first: i64,
+            last: i64,
+        }
+        #[derive(Default)]
+        struct NodeAgg {
+            hits: i64,
+            sessions: HashSet<String>,
+            first: i64,
+            last: i64,
+        }
+        #[derive(Default)]
+        struct SpanAgg {
+            begin_t: Option<i64>,
+            test_id: Option<String>,
+            status: Option<String>,
+            end_t: Option<i64>,
+        }
+        let mut edges: HashMap<(String, String), EdgeAgg> = HashMap::new();
+        let mut nodes: HashMap<String, NodeAgg> = HashMap::new();
+        let mut spans: HashMap<(String, String), SpanAgg> = HashMap::new();
+        let mut unresolved: HashMap<(String, String), (Option<String>, i64, HashSet<String>)> = HashMap::new();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let (session, _seq, t, span, event, confidence, reason, test_id, status, from, to, node) =
+                r.map_err(|e| e.to_string())?;
+            let rec = recorded.get(&session).copied().unwrap_or(0);
+            let bump_node = |nodes: &mut HashMap<String, NodeAgg>, id: &str, resolved: bool| {
+                if resolved {
+                    let a = nodes.entry(id.to_string()).or_default();
+                    a.hits += 1;
+                    a.sessions.insert(session.clone());
+                    a.first = if a.first == 0 { rec } else { a.first.min(rec) };
+                    a.last = a.last.max(rec);
+                }
+            };
+            match event.as_str() {
+                EV_SPAN_BEGIN => {
+                    let s = spans.entry((session.clone(), span.clone())).or_default();
+                    s.begin_t = Some(t);
+                    if test_id.is_some() {
+                        s.test_id = test_id.clone();
+                    }
+                    if let Some(tid) = &test_id {
+                        let resolved = node_ids.contains(tid);
+                        bump_node(&mut nodes, tid, resolved);
+                        if !resolved {
+                            let e = unresolved
+                                .entry((tid.clone(), event.clone()))
+                                .or_insert_with(|| (Some(confidence.clone()), 0, HashSet::new()));
+                            e.1 += 1;
+                            e.2.insert(session.clone());
+                        }
+                    }
+                }
+                EV_SPAN_END => {
+                    let s = spans.entry((session.clone(), span.clone())).or_default();
+                    s.status = status.clone();
+                    s.end_t = Some(t);
+                }
+                EV_CALL => {
+                    if let (Some(f), Some(to)) = (&from, &to) {
+                        let rf = node_ids.contains(f);
+                        let rt = node_ids.contains(to);
+                        bump_node(&mut nodes, f, rf);
+                        bump_node(&mut nodes, to, rt);
+                        for (r, resolved) in [(f, rf), (to, rt)] {
+                            if !resolved {
+                                let e = unresolved
+                                    .entry((r.clone(), event.clone()))
+                                    .or_insert_with(|| (Some(confidence.clone()), 0, HashSet::new()));
+                                e.1 += 1;
+                                e.2.insert(session.clone());
+                            }
+                        }
+                        if rf && rt {
+                            let a = edges.entry((f.clone(), to.clone())).or_default();
+                            a.hits += 1;
+                            if confidence == CONF_CERTAIN {
+                                a.certain += 1;
+                            } else {
+                                a.inferred += 1;
+                            }
+                            a.sessions.insert(session.clone());
+                            a.first = if a.first == 0 { rec } else { a.first.min(rec) };
+                            a.last = a.last.max(rec);
+                        }
+                    }
+                }
+                EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR => {
+                    if let Some(n) = &node {
+                        let resolved = node_ids.contains(n);
+                        bump_node(&mut nodes, n, resolved);
+                        if !resolved {
+                            let e = unresolved
+                                .entry((n.clone(), event.clone()))
+                                .or_insert_with(|| (Some(confidence.clone()), 0, HashSet::new()));
+                            e.1 += 1;
+                            e.2.insert(session.clone());
+                        }
+                    }
+                    if event == EV_ERROR {
+                        if let Some(tid) = &test_id {
+                            let resolved = node_ids.contains(tid);
+                            bump_node(&mut nodes, tid, resolved);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let _ = reason;
+        }
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO spans(session_id, span, test_id, status, duration_ms, sha) VALUES (?1,?2,?3,?4,?5,?6)")
+                .map_err(|e| e.to_string())?;
+            let mut keys: Vec<&(String, String)> = spans.keys().collect();
+            keys.sort();
+            for k in keys {
+                let s = &spans[k];
+                let duration = match (s.begin_t, s.end_t) {
+                    (Some(b), Some(e)) if e > b => Some(e - b),
+                    _ => None,
+                };
+                ins.execute(params![
+                    k.0,
+                    k.1,
+                    s.test_id,
+                    s.status,
+                    duration,
+                    sha_of.get(&k.0).cloned().flatten()
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO edge_stats(from_id, to_id, hits, certain_hits, inferred_hits, sessions, first_seen, last_seen) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")
+                .map_err(|e| e.to_string())?;
+            let mut keys: Vec<&(String, String)> = edges.keys().collect();
+            keys.sort();
+            for k in keys {
+                let a = &edges[k];
+                ins.execute(params![
+                    k.0,
+                    k.1,
+                    a.hits,
+                    a.certain,
+                    a.inferred,
+                    a.sessions.len() as i64,
+                    a.first,
+                    a.last
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO node_stats(node_id, hits, executed, sessions, first_seen, last_seen) VALUES (?1,?2,1,?3,?4,?5)")
+                .map_err(|e| e.to_string())?;
+            let mut keys: Vec<&String> = nodes.keys().collect();
+            keys.sort();
+            for k in keys {
+                let a = &nodes[k];
+                ins.execute(params![k, a.hits, a.sessions.len() as i64, a.first, a.last])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO unresolved(ref, event, confidence, count, sessions) VALUES (?1,?2,?3,?4,?5)")
+                .map_err(|e| e.to_string())?;
+            let mut keys: Vec<&(String, String)> = unresolved.keys().collect();
+            keys.sort();
+            for k in keys {
+                let (conf, count, sessions) = &unresolved[k];
+                ins.execute(params![k.0, k.1, conf, count, sessions.len() as i64])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn merge(
+    graph: &Path,
+    traces_dir: &Path,
+    session_glob: Option<&str>,
+    out: &Path,
+    root: &Path,
+) -> Result<Value, String> {
+    let node_ids = graph_node_ids(graph)?;
+    let files = trace_files(traces_dir)?;
+    let selected: Vec<PathBuf> = match session_glob {
+        Some(g) => files
+            .into_iter()
+            .filter(|f| f.file_name().map(|n| glob_match(g, &n.to_string_lossy())).unwrap_or(false))
+            .collect(),
+        None => files,
+    };
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut conn = Connection::open(out).map_err(|e| format!("open {}: {e}", out.display()))?;
+    create_observed_schema(&conn)?;
+    let is_new = conn
+        .query_row("SELECT value FROM meta WHERE key='formatVersion'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .is_none();
+    if is_new {
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('formatVersion', ?1)",
+            params![OBSERVED_FORMAT_VERSION.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let sha = head_sha(root);
+    let mut merged = Vec::new();
+    let mut skipped = Vec::new();
+    let mut malformed_total = Vec::new();
+    let cfg = CartoConfig::default();
+    for f in &selected {
+        let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let bytes = std::fs::read(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        let hash = content_hash(&bytes);
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT content_hash FROM sessions WHERE session_id=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing.as_deref() == Some(hash.as_str()) {
+            skipped.push(json!({"session": name, "reason": "unchanged since last merge"}));
+            continue;
+        }
+        let parsed = parse_file(f, &node_ids, &cfg)?;
+        for m in &parsed.malformed {
+            malformed_total.push(json!({"file": name, "line": m["line"], "error": m["error"]}));
+        }
+        let recorded_at = std::fs::metadata(f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_else(now_ms);
+        let runtime = parsed
+            .events
+            .first()
+            .map(|(_, e)| e.runtime.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let spans = parsed
+            .events
+            .iter()
+            .filter(|(_, e)| e.event == EV_SPAN_BEGIN)
+            .count();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM events WHERE session_id=?1", params![name])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sessions(session_id, file, runtime, sha, content_hash, spans, events, recorded_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                name,
+                name,
+                runtime,
+                sha,
+                hash,
+                spans as i64,
+                parsed.events.len() as i64,
+                recorded_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO events(session_id, seq, t, span, runtime, event, confidence, reason, test_id, status, from_id, to_id, node_id, identity, message) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)")
+                .map_err(|e| e.to_string())?;
+            for (i, (_, ev)) in parsed.events.iter().enumerate() {
+                ins.execute(params![
+                    name,
+                    i as i64,
+                    ev.t,
+                    ev.span,
+                    ev.runtime,
+                    ev.event,
+                    ev.confidence,
+                    ev.reason,
+                    ev.test_id,
+                    ev.status,
+                    ev.from,
+                    ev.to,
+                    ev.node,
+                    ev.identity,
+                    ev.message
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        merged.push(json!({"session": name, "events": parsed.events.len()}));
+    }
+    recompute_aggregates(&conn, &node_ids)?;
+    let sessions: Vec<Value> = {
+        let mut stmt = conn
+            .prepare("SELECT session_id, file, runtime, sha, spans, events, recorded_at FROM sessions ORDER BY session_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "session": r.get::<_, String>(0)?,
+                    "file": r.get::<_, String>(1)?,
+                    "runtime": r.get::<_, String>(2)?,
+                    "sha": r.get::<_, Option<String>>(3)?,
+                    "spans": r.get::<_, i64>(4)?,
+                    "events": r.get::<_, i64>(5)?,
+                    "recorded_at": r.get::<_, i64>(6)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r.map_err(|e| e.to_string())?);
+        }
+        v
+    };
+    let events_total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let unresolved_total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM unresolved", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let merged_at = now_ms();
+    let provenance = json!({
+        "sessions": sessions,
+        "session_count": sessions.len(),
+        "head": sha,
+        "merged_at": merged_at,
+        "graph": graph.to_string_lossy(),
+    });
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('provenance', ?1)",
+        params![serde_json::to_string(&provenance).map_err(|e| e.to_string())?],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('merged_at', ?1)",
+        params![merged_at.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "out": out.to_string_lossy(),
+        "graph": graph.to_string_lossy(),
+        "head": sha,
+        "merged_at": merged_at,
+        "merged": merged,
+        "skipped": skipped,
+        "malformed": malformed_total,
+        "sessions": sessions.len(),
+        "events": events_total,
+        "unresolved": unresolved_total,
+        "note": "observed.db is disposable evidence, regenerable from traces/ + graph.db; idempotent per session id",
+    }))
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_cutoff(s: &str) -> Result<i64, String> {
+    if let Ok(secs) = s.parse::<i64>() {
+        return Ok(secs);
+    }
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() == 3 {
+        let y: i64 = parts[0].parse().map_err(|_| format!("bad --before date '{s}' (want YYYY-MM-DD or unix seconds)"))?;
+        let m: u32 = parts[1].parse().map_err(|_| format!("bad --before date '{s}'"))?;
+        let d: u32 = parts[2].parse().map_err(|_| format!("bad --before date '{s}'"))?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Ok(days_from_civil(y, m, d) * 86400);
+        }
+    }
+    Err(format!("bad --before date '{s}' (want YYYY-MM-DD or unix seconds)"))
+}
+
+pub fn forget(traces_dir: &Path, before: &str) -> Result<Value, String> {
+    let cutoff = parse_cutoff(before)?;
+    let files = trace_files(traces_dir)?;
+    let mut deleted = Vec::new();
+    let mut kept = 0usize;
+    for f in files {
+        let mtime = std::fs::metadata(&f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if mtime <= cutoff {
+            let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            std::fs::remove_file(&f).map_err(|e| format!("remove {}: {e}", f.display()))?;
+            deleted.push(name);
+        } else {
+            kept += 1;
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "traces_dir": traces_dir.to_string_lossy(),
+        "before": before,
+        "deleted": deleted,
+        "deleted_count": deleted.len(),
+        "kept": kept,
+        "note": "local hygiene only; everything is regenerable from the working tree",
+    }))
+}
+
+fn longest_suffix_match(name: &[&str], id: &[String]) -> usize {
+    let mut l = 0usize;
+    while l < name.len()
+        && l < id.len()
+        && name[name.len() - 1 - l] == id[id.len() - 1 - l].as_str()
+    {
+        l += 1;
+    }
+    l
+}
+
+pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> Result<Value, String> {
+    if !graph.exists() {
+        return Err(format!(
+            "read {}: no such file (run `carto index` first)",
+            graph.display()
+        ));
+    }
+    let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
+    check_format_version(&conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM nodes WHERE kind='test'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let test_ids: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+    let text = match input {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("read stdin: {e}"))?;
+            buf
+        }
+    };
+    let mut events: Vec<TraceEvent> = Vec::new();
+    let mut unresolved_names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        let rest = match line.strip_prefix("test ") {
+            Some(r) => r,
+            None => continue,
+        };
+        let (name, status) = if let Some(n) = rest.strip_suffix(" ... ok") {
+            (n, "pass")
+        } else if let Some(n) = rest.strip_suffix(" ... FAILED") {
+            (n, "fail")
+        } else if let Some(n) = rest.strip_suffix(" ... ignored") {
+            (n, "skip")
+        } else {
+            continue;
+        };
+        let name = name.trim();
+        let name_segs: Vec<&str> = name.split("::").collect();
+        let matches: Vec<&String> = test_ids
+            .iter()
+            .filter(|id| {
+                let id_segs: Vec<String> = id
+                    .strip_prefix("test:")
+                    .unwrap_or(id)
+                    .split("::")
+                    .map(|s| {
+                        let base = s.rsplit('/').next().unwrap_or(s);
+                        base.strip_suffix(".rs").unwrap_or(base).to_string()
+                    })
+                    .collect();
+                let l = longest_suffix_match(&name_segs, &id_segs);
+                l == name_segs.len()
+            })
+            .collect();
+        let test_id = if matches.len() == 1 {
+            Some(matches[0].clone())
+        } else {
+            unresolved_names.push(name.to_string());
+            None
+        };
+        let span = name.to_string();
+        events.push(TraceEvent {
+            t: 0,
+            span: span.clone(),
+            runtime: RUNTIME_RUST_TEST.to_string(),
+            event: EV_SPAN_BEGIN.to_string(),
+            confidence: CONF_CERTAIN.to_string(),
+            reason: None,
+            parent: None,
+            test_id: test_id.clone(),
+            status: None,
+            from: None,
+            to: None,
+            node: None,
+            identity: None,
+            message: None,
+        });
+        events.push(TraceEvent {
+            t: 0,
+            span,
+            runtime: RUNTIME_RUST_TEST.to_string(),
+            event: EV_SPAN_END.to_string(),
+            confidence: CONF_CERTAIN.to_string(),
+            reason: None,
+            parent: None,
+            test_id,
+            status: Some(status.to_string()),
+            from: None,
+            to: None,
+            node: None,
+            identity: None,
+            message: None,
+        });
+    }
+    if events.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "tests": 0,
+            "out": Value::Null,
+            "unresolved": [],
+            "note": "no `test <name> ... ok|FAILED|ignored` lines found in runner output; nothing written",
+        }));
+    }
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = format!("cargo-test-{secs}-{}.trace", std::process::id());
+    let out_path = out_dir.join(&file_name);
+    let mut text_out = String::new();
+    for ev in &events {
+        text_out.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+        text_out.push('\n');
+    }
+    std::fs::write(&out_path, &text_out).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    let resolved = events.iter().filter(|e| e.event == EV_SPAN_BEGIN && e.test_id.is_some()).count();
+    Ok(json!({
+        "ok": true,
+        "runner": RUNTIME_RUST_TEST,
+        "out": out_path.to_string_lossy(),
+        "tests": events.len() / 2,
+        "resolved": resolved,
+        "unresolved": unresolved_names,
+        "note": "spans are certain; call edges are only emitted by instrumented boundaries, not by this adapter",
+    }))
+}
