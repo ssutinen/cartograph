@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 const BUDGET: u64 = 15 * 1024 * 1024;
 
 pub fn run(graph_path: &Path, out_path: &Path, sources_dir: Option<&Path>) -> Result<Value, String> {
-    let graph_bytes = std::fs::read(graph_path).map_err(|e| format!("read {}: {e}", graph_path.display()))?;
-    let graph: Value = serde_json::from_slice(&graph_bytes).map_err(|e| format!("parse graph: {e}"))?;
+    let graph: Value = serde_json::to_value(&crate::model::Graph::from_db(graph_path)?)
+        .map_err(|e| format!("serialize graph: {e}"))?;
     let sources_dir = sources_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| graph_path.parent().map(|p| p.join("sources")).unwrap_or_else(|| PathBuf::from("sources")));
@@ -16,10 +16,11 @@ pub fn run(graph_path: &Path, out_path: &Path, sources_dir: Option<&Path>) -> Re
     if sources_dir.is_dir() {
         collect_sources(&sources_dir, &sources_dir, &mut sources, &mut sources_total)?;
     }
+    let graph_text = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
     let payload = json!({
         "formatVersion": graph.get("formatVersion").cloned().unwrap_or(json!(1)),
         "generator": graph.get("generator").cloned().unwrap_or(json!({"name":"carto"})),
-        "graphGz": b64_gzip(&graph_bytes),
+        "graphGz": b64_gzip(graph_text.as_bytes()),
         "sourcesGz": sources,
         "sourcesDir": if sources_dir.is_dir() { sources_dir.to_string_lossy().to_string() } else { String::new() },
         "budgetBytes": BUDGET,

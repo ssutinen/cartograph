@@ -3,7 +3,7 @@ name = "carto"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Cartograph: index a codebase once into a queryable JSON graph (graph.json); render it for humans and agents."
+description = "Cartograph: index a codebase once into a queryable SQLite graph (graph.db); render it for humans and agents."
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -16,3 +16,5 @@ tree-sitter-rust = "0.24"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tree-sitter-go = "0.25.0"
 tree-sitter-typescript = "0.23.2"
+
+rusqlite = { version = "0.32", features = ["bundled"] }

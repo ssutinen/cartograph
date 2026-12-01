@@ -34,12 +34,18 @@ enum Command {
         out: PathBuf,
     },
     Query(QueryArgs),
+    Export {
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = "graph.json")]
+        out: PathBuf,
+    },
     Validate {
-        #[arg(long, default_value = ".carto/graph.json")]
+        #[arg(long, default_value = ".carto/graph.db")]
         graph: PathBuf,
     },
     Html {
-        #[arg(long, default_value = ".carto/graph.json")]
+        #[arg(long, default_value = ".carto/graph.db")]
         graph: PathBuf,
         #[arg(long, default_value = ".carto/dist/index.html")]
         out: PathBuf,
@@ -53,7 +59,7 @@ enum Command {
 struct QueryArgs {
     #[command(subcommand)]
     verb: Verb,
-    #[arg(long, default_value = ".carto/graph.json", global = true)]
+    #[arg(long, default_value = ".carto/graph.db", global = true)]
     graph: PathBuf,
     #[arg(long, global = true)]
     json: bool,
@@ -152,10 +158,11 @@ fn print_line(line: &str) {
     let _ = out.flush();
 }
 
-fn load_graph(path: &PathBuf) -> Result<Graph, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("read {}: {e} (run `carto index` first)", path.display()))?;
-    Graph::from_json(&text)
+fn load_db(path: &PathBuf) -> Result<rusqlite::Connection, String> {
+    if !path.exists() {
+        return Err(format!("read {}: no such file (run `carto index` first)", path.display()));
+    }
+    rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))
 }
 
 fn run(cli: Cli) -> Result<u8, String> {
@@ -189,7 +196,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             Ok(0)
         }
         Command::Query(args) => {
-            let g = load_graph(&args.graph)?;
+            let db = load_db(&args.graph)?;
             let verb = match args.verb {
                 Verb::Node { id } => query::Verb::Node { id },
                 Verb::Deps { id, in_, out, both, types, depth } => {
@@ -219,7 +226,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                             .map(|p| p.join("sources"))
                             .unwrap_or_else(|| PathBuf::from(".carto/sources"))
                     });
-                    let resp = query::source(&g, &id, &sources)?;
+                    let resp = query::source(&db, &id, &sources)?;
                     if resp.items.is_empty() {
                         return Ok(1);
                     }
@@ -259,9 +266,9 @@ fn run(cli: Cli) -> Result<u8, String> {
                 Verb::Diff { .. } => {
                     let a = match &args.verb { Verb::Diff { a, .. } => a.clone(), _ => unreachable!() };
                     let b = match &args.verb { Verb::Diff { b, .. } => b.clone(), _ => unreachable!() };
-                    let ga = load_graph(&a)?;
-                    let gb = load_graph(&b)?;
-                    let resp = query::diff(&ga, &gb)?;
+                    let da = load_db(&a)?;
+                    let db2 = load_db(&b)?;
+                    let resp = query::diff(&da, &db2)?;
                     if args.json {
                         print_line(&serde_json::to_string_pretty(&resp.doc.unwrap()).unwrap());
                     } else {
@@ -272,7 +279,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     return Ok(0);
                 }
             };
-            let resp = query::execute(&g, &verb)?;
+            let resp = query::execute(&db, &verb)?;
             if resp.items.is_empty() {
                 return Ok(1);
             }
@@ -287,10 +294,16 @@ fn run(cli: Cli) -> Result<u8, String> {
             Ok(0)
         }
         Command::Validate { graph } => {
-            let g = load_graph(&graph)?;
+            let g = Graph::from_db(&graph)?;
             let (report, ok) = validate::run(&g);
             print_line(&serde_json::to_string_pretty(&report).unwrap());
             Ok(if ok { 0 } else { 2 })
+        }
+        Command::Export { graph, out } => {
+            let g = Graph::from_db(&graph)?;
+            std::fs::write(&out, g.to_json()).map_err(|e| format!("write {}: {e}", out.display()))?;
+            print_line(&json!({"ok": true, "graph": graph.to_string_lossy(), "out": out.to_string_lossy(), "nodes": g.nodes.len(), "edges": g.edges.len()}).to_string());
+            Ok(0)
         }
         Command::Html { graph, out, sources } => {
             let report = carto::html::run(&graph, &out, sources.as_deref())?;
