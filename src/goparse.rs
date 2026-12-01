@@ -171,9 +171,9 @@ fn visit(node: Node, st: &mut State) {
             if let Some(n) = node.child_by_field_name("name") {
                 let name = text(n, st.src);
                 if !rtype.is_empty() {
-                    add_symbol(st, node, "fn", name.clone(), true);
-                    let q = format!("{rtype}::{name}");
                     st.scope.push(rtype);
+                    add_symbol(st, node, "fn", name.clone(), true);
+                    let q = qual(&st.scope, &name);
                     st.caller.push(q);
                     if let Some(body) = node.child_by_field_name("body") {
                         let mut c = body.walk();
