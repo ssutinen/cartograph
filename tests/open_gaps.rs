@@ -178,6 +178,79 @@ fn gap4_svelte_markup_calls_are_read() {
 }
 
 #[test]
+fn gap4_svelte_markup_with_multibyte_text_does_not_panic() {
+    let dir = write_fixture(
+        "gap4mb",
+        &[
+            (".gitignore", "/.carto\n"),
+            (".carto.toml", "languages = [\"typescript\"]\n\n[repo]\nname = \"gap4mb\"\n"),
+            ("web/package.json", "{\"name\": \"gap4mb-web\", \"private\": true}\n"),
+            ("web/src/engine.ts", "export function sync(x: number): number { return x; }\n"),
+            (
+                "web/src/Comp.svelte",
+                "<script lang=\"ts\">\n  import { sync } from \"./engine\";\n</script>\n<p>— em dash and ünïcödé before the tag —</p>\n<button onclick={() => sync(1)}>— {sync(2)} —</button>\n",
+            ),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let callers = callers_of(&graph, "symbol:web/src/engine.ts::sync");
+    assert!(
+        callers.iter().any(|c| c == "file:web/src/Comp.svelte"),
+        "markup calls must survive multibyte text: {callers:?}"
+    );
+}
+
+#[test]
+fn ts_path_aliases_and_sveltekit_lib_resolve() {
+    let dir = write_fixture(
+        "alias",
+        &[
+            (".gitignore", "/.carto\n"),
+            (".carto.toml", "languages = [\"typescript\"]\n\n[repo]\nname = \"alias\"\n"),
+            (
+                "web/package.json",
+                "{\"name\": \"alias-web\", \"private\": true, \"imports\": {\"#lib\": \"./src/lib/index.js\", \"#lib/*\": \"./src/lib/*\"}}\n",
+            ),
+            ("web/svelte.config.js", "export default {};\n"),
+            (
+                "web/tsconfig.json",
+                "{\n  // jsonc comment\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@/*\": [\"./src/*\"] }\n  }\n}\n",
+            ),
+            (
+                "web/src/lib/utils/styles.ts",
+                "export function cn(...xs: string[]): string { return xs.join(\" \"); }\n",
+            ),
+            ("web/src/lib/helper.ts", "export function helper(x: number): number { return x; }\n"),
+            (
+                "web/src/app.ts",
+                "import { helper } from \"@/lib/helper.js\";\nexport function boot() { const v = helper(1); return v; }\n",
+            ),
+            (
+                "web/src/Comp.svelte",
+                "<script lang=\"ts\">\n  import { cn } from \"#lib/utils/styles.js\";\n</script>\n<div class={cn(\"a\", \"b\")}>x</div>\n",
+            ),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let cn_callers = callers_of(&graph, "symbol:web/src/lib/utils/styles.ts::cn");
+    assert!(
+        cn_callers.iter().any(|c| c == "file:web/src/Comp.svelte"),
+        "#lib alias markup call must resolve: {cn_callers:?}"
+    );
+    let helper_callers = callers_of(&graph, "symbol:web/src/lib/helper.ts::helper");
+    assert!(
+        helper_callers.iter().any(|c| c == "symbol:web/src/app.ts::boot"),
+        "@/* tsconfig path alias call must resolve: {helper_callers:?}"
+    );
+    let o = query(&graph, &["deps", "file:web/src/Comp.svelte", "--out", "--type", "imports", "--json"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("file:web/src/lib/utils/styles.ts"), "#lib import edge: {text}");
+}
+
+#[test]
 fn gap8_class_field_arrows_are_symbols() {
     let dir = write_fixture(
         "gap8",

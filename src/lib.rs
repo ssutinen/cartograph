@@ -9,6 +9,7 @@ pub mod model;
 pub mod query;
 pub mod rustparse;
 pub mod trace;
+pub mod tsconfig;
 pub mod tsparse;
 pub mod validate;
 pub mod walk;
