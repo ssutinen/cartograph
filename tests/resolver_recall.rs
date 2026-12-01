@@ -31,7 +31,7 @@ fn rust_recall_fixture(tag: &str) -> PathBuf {
         ),
         (
             "crates/cap-log/src/lib.rs",
-            "mod inner;\n\npub fn ship(x: u32) -> u32 {\n    transit_log::receive(x) + transit_log::fold(x) + transit_log::bonus(x) + crate::inner::deep(x)\n}\n",
+            "mod inner;\n\npub fn ship(x: u32) -> u32 {\n    transit_log::receive(x) + transit_log::fold(x) + transit_log::bonus(x) + crate::inner::deep(x) + transit_log::receive::nope(x)\n}\n",
         ),
         ("crates/cap-log/src/inner.rs", "pub fn deep(x: u32) -> u32 {\n    x\n}\n"),
     ];
@@ -100,6 +100,14 @@ fn rust_path_qualified_calls_and_reexports_resolve_without_use() {
     let actual: Vec<&str> = v["actual_deps"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     assert!(actual.contains(&"package:transit-log"), "path-named crate counts as used: {actual:?}");
     assert!(v.get("drift").is_none() || v["drift"].is_null(), "no drift for path-only usage: {v}");
+
+    let o = query(&graph, &["node", "file:crates/cap-log/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(
+        v["unresolved_sites"].as_u64(),
+        Some(1),
+        "transit_log::receive::nope must terminate resolution and count as unresolved: {v}"
+    );
 }
 
 fn go_store_fixture(tag: &str) -> PathBuf {
