@@ -144,6 +144,13 @@ html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:1
 .depRow .t { color:var(--dim); font-size:11px; }
 .depRow.inf .t { color:#b08968; }
 .tag { display:inline-block; background:var(--panel2); border:1px solid var(--line); border-radius:4px; padding:0 5px; margin:1px 2px 1px 0; font-size:11px; color:var(--dim); }
+#viewsBar { border-top:1px solid var(--line); padding:6px 8px; max-height:190px; overflow:auto; }
+#viewsBar > button { width:100%; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px; cursor:pointer; margin-bottom:4px; }
+.vrow { display:flex; gap:6px; align-items:center; padding:2px; }
+.vrow .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; color:var(--acc); }
+.vrow .del { color:var(--dim); cursor:pointer; }
+#status button { background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:2px 8px; cursor:pointer; font-size:12px; }
+#status button.on { border-color:var(--acc); color:var(--acc); }
 </style>
 </head>
 <body>
@@ -152,6 +159,7 @@ html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:1
     <input id="search" placeholder="search nodes… (fuzzy)">
     <div id="searchResults"></div>
     <div id="tree"></div>
+    <div id="viewsBar"><button id="saveView" title="save current view (node, zoom, mode) to localStorage">+ save view</button><div id="viewsList"></div></div>
   </div>
   <div id="center">
     <canvas id="canvas"></canvas>
@@ -162,7 +170,7 @@ html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:1
     <div id="tabs"><button data-tab="deps" class="on">Deps</button><button data-tab="metrics">Metrics</button><button data-tab="source">Source</button></div>
     <div id="detail"></div>
   </div>
-  <div id="status"><span id="stView"></span><span id="stCounts"></span><label><input type="checkbox" id="stInferred" checked> inferred edges</label></div>
+  <div id="status"><span id="stView"></span><span id="stCounts"></span><label><input type="checkbox" id="stInferred" checked> inferred edges</label><button id="btnImpact" title="highlight impact set (dependents) of the selection, by hop ring">impact</button><button id="btnSub" title="highlight the used subgraph of the selection and list dead weight">subgraph</button><span id="stMode">mode: explore</span></div>
 </div>
 <script>window.__CARTO_PAYLOAD__ = __PAYLOAD__;</script>
 <script>
@@ -170,6 +178,7 @@ html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:1
 const PAYLOAD = window.__CARTO_PAYLOAD__;
 let G = null, SRC = {}, CH = {}, PARENT = {}, OUT = {}, IN = {}, BYID = {};
 let cur = null, sel = null, zoom = 1, pan = {x:0, y:0}, showInf = true, rects = [];
+let mode = "explore", hl = null, rings = null, deadList = null;
 const KIND_COLOR = {repo:"#ffffff",workspace:"#7aa2f7",package:"#4c8dff",module:"#9ece6a",file:"#8a93a5",symbol:"#6a5",test:"#e0af68",doc:"#bb9af7",contract:"#f7768e",deployable:"#ff9e64",generated:"#565f89",recipe:"#565f89"};
 const $ = s => document.querySelector(s);
 
@@ -198,7 +207,11 @@ async function init() {
   window.addEventListener("resize", resize);
   draw();
   applyHash();
-  $("#stInferred").addEventListener("change", e => { showInf = e.target.checked; draw(); });
+  $("#stInferred").addEventListener("change", e => { showInf = e.target.checked; refreshMode(); draw(); });
+  $("#btnImpact").addEventListener("click", () => setMode(mode === "impact" ? "explore" : "impact"));
+  $("#btnSub").addEventListener("click", () => setMode(mode === "subgraph" ? "explore" : "subgraph"));
+  $("#saveView").addEventListener("click", () => { const name = prompt("view name", sel || cur); if (name) saveView(name); });
+  renderViews();
   $("#search").addEventListener("input", e => doSearch(e.target.value));
   for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => { for (const x of document.querySelectorAll("#tabs button")) x.classList.remove("on"); b.classList.add("on"); renderDetail(); });
   const cv = $("#canvas");
@@ -255,6 +268,7 @@ function jumpTo(id) {
   location.hash = "node=" + encodeURIComponent(id);
   let p = PARENT[id];
   if (p && !CH[cur].includes(id)) cur = p;
+  refreshMode();
   renderAll();
 }
 
@@ -293,6 +307,7 @@ function draw() {
     if (e.type === "contains") continue;
     if (!inSet.has(e.from) && !inSet.has(e.to)) continue;
     if (e.confidence === "inferred" && !showInf) continue;
+    if (hl && !(hl.has(e.from) && hl.has(e.to))) continue;
     const a = rects.find(r => r.id === e.from), b = rects.find(r => r.id === e.to);
     if (!a || !b) continue;
     ctx.strokeStyle = e.confidence === "inferred" ? "#b08968" : "#5b6578";
@@ -306,9 +321,15 @@ function draw() {
   for (const r of rects) {
     const n = G.nodes[r.id];
     const c = KIND_COLOR[n.kind] || "#8a93a5";
+    ctx.globalAlpha = (!hl || hl.has(r.id)) ? 1 : 0.12;
     ctx.fillStyle = sel === r.id ? "#223252" : "#1c212b";
     ctx.strokeStyle = c;
+    if (rings) {
+      const ri = rings.findIndex(ring => ring.includes(r.id));
+      if (ri > 0) ctx.strokeStyle = ringColor(ri);
+    }
     ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 8); ctx.fill(); ctx.stroke();
+    ctx.globalAlpha = 1;
     ctx.fillStyle = c;
     ctx.font = "10px sans-serif";
     ctx.fillText(n.kind, r.x + 8, r.y + 15);
@@ -347,6 +368,109 @@ function renderBreadcrumb() {
   });
 }
 
+function ringColor(ri) { return "hsl(" + ((ri * 47) % 360) + " 70% 60%)"; }
+
+function computeImpact(id) {
+  const adj = {};
+  for (const e of G.edges) {
+    if (e.confidence === "inferred" && !showInf) continue;
+    (adj[e.to] = adj[e.to] || []).push(e.from);
+  }
+  const seen = new Set([id]);
+  const rings = [[id]];
+  let frontier = [id];
+  while (frontier.length) {
+    const next = [];
+    for (const c of frontier) for (const nb of (adj[c] || [])) if (!seen.has(nb)) { seen.add(nb); next.push(nb); }
+    if (next.length) { next.sort(); rings.push(next); }
+    frontier = next;
+  }
+  return rings;
+}
+
+function computeSubgraph(id) {
+  const adj = {};
+  for (const e of G.edges) {
+    if (e.confidence === "inferred" && !showInf) continue;
+    (adj[e.from] = adj[e.from] || []).push(e.to);
+  }
+  const used = new Set([id]);
+  const q = [id];
+  while (q.length) { const c = q.pop(); for (const nb of (adj[c] || [])) if (!used.has(nb)) { used.add(nb); q.push(nb); } }
+  const p = PARENT[id];
+  const dead = p ? (CH[p] || []).filter(c => c !== id && !used.has(c)) : [];
+  return { used, dead };
+}
+
+function refreshMode() {
+  if (mode === "impact" && sel) {
+    rings = computeImpact(sel);
+    hl = new Set();
+    rings.forEach(r => r.forEach(x => hl.add(x)));
+    deadList = null;
+  } else if (mode === "subgraph" && sel) {
+    const sg = computeSubgraph(sel);
+    hl = sg.used;
+    deadList = sg.dead;
+    rings = null;
+  } else {
+    hl = null; rings = null; deadList = null;
+  }
+}
+
+function setMode(m) {
+  mode = m;
+  $("#btnImpact").classList.toggle("on", m === "impact");
+  $("#btnSub").classList.toggle("on", m === "subgraph");
+  $("#stMode").textContent = "mode: " + m;
+  refreshMode();
+  renderAll();
+}
+
+function viewsKey() { return "carto.views." + G.repo.id; }
+function loadViews() { try { return JSON.parse(localStorage.getItem(viewsKey()) || "{}"); } catch (e) { return {}; } }
+function saveView(name) {
+  const v = loadViews();
+  v[name] = { node: sel, cur, zoom, mode, pan };
+  localStorage.setItem(viewsKey(), JSON.stringify(v));
+  renderViews();
+}
+function renderViews() {
+  const box = $("#viewsList");
+  box.innerHTML = "";
+  const vs = loadViews();
+  for (const name in vs) {
+    const row = document.createElement("div");
+    row.className = "vrow";
+    const nm = document.createElement("span");
+    nm.className = "nm";
+    nm.textContent = name;
+    nm.title = JSON.stringify(vs[name]);
+    nm.onclick = () => applyView(name);
+    const del = document.createElement("span");
+    del.className = "del";
+    del.textContent = "\u2715";
+    del.onclick = () => { const v = loadViews(); delete v[name]; localStorage.setItem(viewsKey(), JSON.stringify(v)); renderViews(); };
+    row.append(nm, del);
+    box.appendChild(row);
+  }
+}
+function applyView(name) {
+  const v = loadViews()[name];
+  if (!v) return;
+  if (v.cur) cur = v.cur;
+  sel = v.node || null;
+  zoom = v.zoom || 1;
+  if (v.pan) pan = v.pan;
+  mode = v.mode || "explore";
+  $("#btnImpact").classList.toggle("on", mode === "impact");
+  $("#btnSub").classList.toggle("on", mode === "subgraph");
+  $("#stMode").textContent = "mode: " + mode;
+  if (sel) location.hash = "node=" + encodeURIComponent(sel);
+  refreshMode();
+  renderAll();
+}
+
 function buildTree() {
   const box = $("#tree");
   box.innerHTML = "";
@@ -372,7 +496,7 @@ function buildTree() {
   row(G.repo.id, 0);
 }
 
-function select(id) { sel = id; location.hash = "node=" + encodeURIComponent(id); renderAll(); }
+function select(id) { sel = id; location.hash = "node=" + encodeURIComponent(id); refreshMode(); renderAll(); }
 
 function renderAll() { buildTree(); renderBreadcrumb(); draw(); renderDetail(); }
 
@@ -387,6 +511,11 @@ function renderDetail() {
   const tab = document.querySelector("#tabs button.on").dataset.tab;
   let html = "<h3>" + esc(n.label || sel) + "</h3><div class='id'>" + esc(sel) + "</div>";
   if (tab === "deps") {
+    html += "<div style='margin-bottom:6px'><button class='depRow' id='btnImp2' style='border:1px solid var(--line)'>impact set (dependents)</button> <button class='depRow' id='btnSub2' style='border:1px solid var(--line)'>used subgraph</button></div>";
+    if (deadList && deadList.length) {
+      html += "<h4>dead weight (" + deadList.length + " siblings unused)</h4>";
+      for (const d of deadList) html += "<div class='depRow' data-to='" + esc(d) + "'>" + esc(d) + "</div>";
+    }
     html += "<h4>out</h4>";
     for (const e of (OUT[sel] || [])) html += depRow(e.from, e.to, e);
     html += "<h4>in</h4>";
@@ -422,6 +551,10 @@ function renderDetail() {
   for (const el of box.querySelectorAll(".depRow")) {
     el.onclick = () => jumpTo(el.dataset.to);
   }
+  const b2 = box.querySelector("#btnImp2");
+  if (b2) b2.onclick = () => setMode("impact");
+  const b3 = box.querySelector("#btnSub2");
+  if (b3) b3.onclick = () => setMode("subgraph");
 }
 
 function depRow(from, to, e) {
@@ -443,6 +576,8 @@ function hitTest(e) {
 function applyHash() {
   const m = location.hash.match(/node=([^&]+)/);
   if (m) { try { jumpTo(decodeURIComponent(m[1])); } catch (e) {} }
+  const v = location.hash.match(/view=([^&]+)/);
+  if (v) { try { applyView(decodeURIComponent(v[1])); } catch (e) {} }
 }
 
 init().catch(e => {

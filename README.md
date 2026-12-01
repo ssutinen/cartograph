@@ -118,8 +118,8 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 |---|---|---|
 | v0.1 | CLI skeleton, tree-sitter Rust, `graph.json`, query verbs, validate | **this** |
 | v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | **this** |
-| v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | first cut shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links; semantic zoom/Sugiyama next) |
-| v0.4 | Impact mode, saved views, subgraph/dead-weight UI | |
+| v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links); semantic zoom/Sugiyama next |
+| v0.4 | Impact mode, saved views, subgraph/dead-weight UI | **this** (in the bundle: impact rings + dimming, saved views in localStorage, subgraph highlight + dead-weight list) |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
 | v2 | History mode, diff-based impact, MCP server over the query core | |
 | v3 | Incremental indexing, Mermaid/dot export, agent-facing AGENTS.md generation | |
