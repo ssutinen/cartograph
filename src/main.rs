@@ -43,6 +43,8 @@ enum Command {
         graph: PathBuf,
         #[arg(long, default_value = ".carto/dist/index.html")]
         out: PathBuf,
+        #[arg(long)]
+        sources: Option<PathBuf>,
     },
     Version,
 }
@@ -205,11 +207,11 @@ fn run(cli: Cli) -> Result<u8, String> {
             print_line(&serde_json::to_string_pretty(&report).unwrap());
             Ok(if ok { 0 } else { 2 })
         }
-        Command::Html { graph, out } => Err(format!(
-            "carto html lands in v0.3 (spec section 10); v0.1 ships index/query/validate. graph: {}, out: {}",
-            graph.display(),
-            out.display()
-        )),
+        Command::Html { graph, out, sources } => {
+            let report = carto::html::run(&graph, &out, sources.as_deref())?;
+            print_line(&report.to_string());
+            Ok(0)
+        }
         Command::Version => {
             print_line(&json!({"name": "carto", "version": carto::version()}).to_string());
             Ok(0)

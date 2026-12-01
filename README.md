@@ -6,7 +6,7 @@ Three layers, strictly one-directional: tree-sitter + manifest parsers → `grap
 
 ## Status
 
-v0.1 — CLI skeleton, tree-sitter for Rust, `graph.json` schema, query verbs, validate. Go/TS/Svelte parsers and the HTML bundle land in v0.2/v0.3 (see the spec roadmap).
+v0.1 — CLI skeleton, tree-sitter for Rust, `graph.json` schema, query verbs, validate — plus a first cut of the v0.3 HTML bundle (`carto html`). Go/TS/Svelte parsers land in v0.2.
 
 ## Install / build
 
@@ -22,8 +22,11 @@ carto index                         # parse tree -> .carto/graph.json (+ .carto/
 carto query search cap_abi          # JSONL answers on stdout, pipeable with jq
 carto query impact package:cap-abi --json
 carto validate                      # graph invariants
-carto html                          # v0.3: single-file HTML bundle (not yet implemented)
+carto html                          # write .carto/dist/index.html — single self-contained bundle
 carto version
+
+# then open the bundle (works over file:// and any static server, no external requests):
+#   .carto/dist/index.html
 ```
 
 `carto index` is deterministic: same tree + same HEAD → byte-identical `graph.json` (covered by a golden snapshot test).
@@ -101,7 +104,7 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 |---|---|---|
 | v0.1 | CLI skeleton, tree-sitter Rust, `graph.json`, query verbs, validate | **this** |
 | v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | next |
-| v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | |
+| v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | first cut shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links; semantic zoom/Sugiyama next) |
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
 | v2 | History mode, diff-based impact, MCP server over the query core | |

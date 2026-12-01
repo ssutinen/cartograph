@@ -1,5 +1,6 @@
 pub mod churn;
 pub mod config;
+pub mod html;
 pub mod index;
 pub mod manifest;
 pub mod model;
