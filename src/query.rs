@@ -3,9 +3,10 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+#[derive(Debug)]
 pub enum Verb {
     Node { id: String },
-    Deps { id: String, dir: String, types: Vec<String>, depth: usize },
+    Deps { id: String, dir: String, types: Vec<String>, depth: usize, external: bool },
     Search { term: String, kind: Option<String>, limit: usize },
     Impact { id: String, types: Vec<String>, direction: String },
     Cycles { min: usize, file: bool },
@@ -13,6 +14,7 @@ pub enum Verb {
     Trace { a: String, b: String, max_paths: usize, types: Vec<String> },
     Subgraph { id: String, types: Vec<String> },
     List { kind: Option<String>, package: Option<String>, limit: usize },
+    Coverage { id: String },
     Stats,
 }
 
@@ -33,7 +35,7 @@ impl Resp {
 pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
     match verb {
         Verb::Node { id } => node(db, id),
-        Verb::Deps { id, dir, types, depth } => deps(db, id, dir, types, *depth),
+        Verb::Deps { id, dir, types, depth, external } => deps(db, id, dir, types, *depth, *external),
         Verb::Search { term, kind, limit } => search(db, term, kind.as_deref(), *limit),
         Verb::Impact { id, types, direction } => impact(db, id, types, direction),
         Verb::Cycles { min, file } => cycles(db, *min, *file),
@@ -41,6 +43,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Trace { a, b, max_paths, types } => trace(db, a, b, *max_paths, types),
         Verb::Subgraph { id, types } => subgraph(db, id, types),
         Verb::List { kind, package, limit } => list(db, kind.as_deref(), package.as_deref(), *limit),
+        Verb::Coverage { id } => coverage(db, id),
         Verb::Stats => stats(db),
     }
 }
@@ -112,7 +115,56 @@ fn require(db: &Connection, id: &str) -> Result<(), String> {
     if n.is_some() {
         Ok(())
     } else {
-        Err(format!("unknown node: {id}"))
+        Err(unknown_node(db, id))
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn unknown_node(db: &Connection, id: &str) -> String {
+    let prefix = id.split(':').next().unwrap_or("");
+    let pat = format!("{prefix}:%");
+    let mut stmt = match db.prepare("SELECT id FROM nodes WHERE id LIKE ?1") {
+        Ok(s) => s,
+        Err(_) => return format!("unknown node: {id}"),
+    };
+    let rows = stmt.query_map(rusqlite::params![pat], |r| r.get::<_, String>(0));
+    let candidates: Vec<String> = match rows {
+        Ok(rs) => rs.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    };
+    let id_lc = id.to_lowercase();
+    let threshold = (id_lc.len() / 3).max(3);
+    let mut scored: Vec<(usize, i64, String)> = candidates
+        .into_iter()
+        .filter(|c| *c != id)
+        .map(|c| {
+            let d = levenshtein(&c.to_lowercase(), &id_lc);
+            let f = fuzzy(&c.to_lowercase(), &id_lc).unwrap_or(i64::MIN);
+            (d, -f, c)
+        })
+        .filter(|(d, _, _)| *d <= threshold)
+        .collect();
+    scored.sort();
+    let suggestions: Vec<String> = scored.into_iter().take(5).map(|(_, _, c)| c).collect();
+    if suggestions.is_empty() {
+        format!("unknown node: {id}")
+    } else {
+        format!("unknown node: {id} (did you mean: {}?)", suggestions.join(", "))
     }
 }
 
@@ -387,7 +439,7 @@ fn node(db: &Connection, id: &str) -> Result<Resp, String> {
     Ok(Resp::one(v))
 }
 
-fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth: usize) -> Result<Resp, String> {
+fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth: usize, external: bool) -> Result<Resp, String> {
     require(db, id)?;
     let mut seen_edges: BTreeMap<(String, String, String), (Edge, String)> = BTreeMap::new();
     let mut nodes: HashSet<String> = HashSet::from([id.to_string()]);
@@ -416,17 +468,65 @@ fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth: usize) ->
     }
     let mut node_list: Vec<String> = nodes.into_iter().collect();
     node_list.sort();
-    let doc = json!({
+    let mut doc = json!({
         "id": id,
         "direction": dir,
         "depth": depth,
         "edges": edges,
         "nodes": node_list,
     });
+    if external {
+        let mut ext: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for n in &node_list {
+            if let Some(v) = node_doc(db, n)? {
+                if v.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {
+                    if let Some(ei) = v.get("external_imports").and_then(|e| e.as_array()) {
+                        let names: Vec<String> = ei.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                        if !names.is_empty() {
+                            ext.insert(n.clone(), names);
+                        }
+                    }
+                }
+            }
+        }
+        doc["external"] = json!(ext);
+    }
     Ok(Resp {
         items: edges,
         doc: Some(doc),
     })
+}
+
+fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
+    require(db, id)?;
+    let mut test_ids: BTreeSet<String> = BTreeSet::new();
+    for e in edge_rows(db, id, "in", &[EDGE_TESTS.to_string()])? {
+        test_ids.insert(e.from.clone());
+    }
+    if let Some(v) = node_doc(db, id)? {
+        if v.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {
+            if let Some(path) = v.get("path").and_then(|p| p.as_str()) {
+                let prefix = format!("test:{path}::");
+                let mut stmt = db
+                    .prepare("SELECT id FROM nodes WHERE kind=?1 AND id LIKE ?2 ORDER BY id")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params![KIND_TEST, format!("{prefix}%")], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    test_ids.insert(row.map_err(|e| e.to_string())?);
+                }
+            }
+        }
+    }
+    let mut cache: HashMap<String, Value> = HashMap::new();
+    let items: Vec<Value> = test_ids
+        .iter()
+        .map(|t| card(db, &mut cache, t))
+        .collect::<Result<Vec<_>, String>>()?;
+    let list: Vec<String> = test_ids.into_iter().collect();
+    let doc = json!({"id": id, "count": list.len(), "tests": list});
+    Ok(Resp { items, doc: Some(doc) })
 }
 
 fn fuzzy(term: &str, target: &str) -> Option<i64> {

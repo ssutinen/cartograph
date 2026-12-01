@@ -36,7 +36,7 @@ carto version
 
 ```
 carto query node <id>                                  # metadata + summary
-carto query deps <id> [--in|--out|--both] [--type imports,calls] [--depth N]
+carto query deps <id> [--in|--out|--both] [--type imports,calls] [--depth N] [--external]  # --external adds per-file external_imports to the doc
 carto query search <term> [--kind symbol|file|package] [--limit N]
 carto query impact <id> [--type ...] [--direction in|out|both]
 carto query cycles [--min N] [--file]
@@ -44,10 +44,11 @@ carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b> [--type imports,calls] [--max-paths N]
 carto query subgraph <id> [--type ...]                  # used-subgraph + dead weight
 carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
+carto query coverage <id>                             # test nodes covering a symbol (tests edges) or file
 carto query stats                                      # one-glance graph overview
 carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges
 carto query source <id> [--sources DIR]                # text of a file/doc; byte-span slice for symbol/test/module
-carto query grep <pattern> [--path PREFIX] [--limit N] # full-text over the sources cache: path:line:col + snippet
+carto query grep <pattern> [--path PREFIX] [--limit N] # full-text over the sources cache: path:line:col + snippet (pattern is a literal substring, not a regex)
 ```
 
 `deps` items are edges plus an `id` field naming the neighbor node reached and a `node` card
@@ -62,9 +63,9 @@ Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` 
 and never counted as drift. `calls` edges are certain within a file; cross-file calls
 resolved through imports are inferred (`reason: "imported-name-match"`).
 
-All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result, `2` error.
+All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result (an `{"empty": true, ...}` marker is printed to stderr), `2` error. Unknown node IDs fail with a `did you mean:` suggestion. Pipe JSONL to jq for lean fields, e.g. `carto query deps file:src/main.rs | jq -r '.id'`.
 
-Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbol:crates/cap-abi/src/lib.rs::parse_document`, `package:cap-abi`, `contract:cap-abi`, `deployable:server`, `generated:assemblies`, `doc:docs/architecture/bus.md`.
+Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbol:crates/cap-abi/src/lib.rs::parse_document`, `package:cap-abi`, `contract:cap-abi`, `deployable:server`, `generated:assemblies`, `doc:docs/architecture/bus.md`. Package IDs use the **manifest package name**, not `[repo] name` — this repo indexes as `package:carto`, not `package:cartograph`. Module IDs are `module:<path>::<name>`.
 
 ## The store (`graph.db`, SQLite)
 
