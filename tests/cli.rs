@@ -584,3 +584,57 @@ fn macro_wrapped_mods_and_items_are_indexed() {
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     assert!(v["text"].as_str().unwrap().contains("pub fn f()"), "source span offset must be correct inside macro: {v}");
 }
+
+#[test]
+fn query_grep_cards_and_tiers() {
+    let dir = fixture_dir("cards");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["grep", "helper"]);
+    assert_eq!(o.status.code(), Some(0));
+    let hits: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let util = hits
+        .iter()
+        .find(|h| h["path"] == "crates/alpha/src/util.rs")
+        .expect("grep finds util.rs");
+    assert_eq!(util["line"], 1);
+    assert!(util["col"].as_u64().unwrap() >= 1);
+    assert!(util["text"].as_str().unwrap().contains("pub fn helper"));
+
+    let o = query(&graph, &["grep", "run", "--path", "crates/beta"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("crates/beta/src/lib.rs"), "grep --path filter");
+
+    let o = query(&graph, &["grep", "zzz-no-such-string"]);
+    assert_eq!(o.status.code(), Some(1), "grep no match -> exit 1");
+
+    let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let helper = v["edges"].as_array().unwrap().iter()
+        .find(|e| e["id"] == "symbol:crates/alpha/src/util.rs::helper")
+        .expect("run->helper edge");
+    assert!(helper["node"]["signature"].as_str().unwrap().contains("pub fn helper"), "node card on deps item: {helper}");
+
+    let o = query(&graph, &["impact", "package:beta"]);
+    let items: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let alpha = items.iter().find(|i| i["id"] == "package:alpha").expect("alpha in impact(beta)");
+    assert_eq!(alpha["label"], "alpha");
+    assert!(alpha["hop"].as_u64().unwrap() >= 1);
+
+    let o = query(&graph, &["subgraph", "file:crates/alpha/src/lib.rs", "--type", "imports", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let used: Vec<&str> = v["used"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(used.contains(&"file:crates/alpha/src/util.rs"), "imports traversal reaches util.rs: {used:?}");
+    assert!(!used.contains(&"module:crates/alpha/src/lib.rs::util"), "contains filtered out: {used:?}");
+
+    let o = query(&graph, &["subgraph", "file:crates/alpha/src/lib.rs", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let used: Vec<&str> = v["used"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(used.contains(&"module:crates/alpha/src/lib.rs::util"), "unfiltered keeps contains: {used:?}");
+}
