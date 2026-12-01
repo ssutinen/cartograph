@@ -8,6 +8,7 @@ struct State<'a> {
     scope: Vec<String>,
     caller: Vec<String>,
     recv: Vec<(String, String)>,
+    locals: Vec<HashMap<String, String>>,
     symbols: Vec<Symbol>,
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
@@ -28,6 +29,7 @@ pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
         scope: Vec::new(),
         caller: Vec::new(),
         recv: Vec::new(),
+        locals: Vec::new(),
         symbols: Vec::new(),
         uses: Vec::new(),
         calls: Vec::new(),
@@ -123,6 +125,37 @@ fn receiver_info(node: Node, src: &[u8]) -> (String, String) {
         }
     }
     (String::new(), String::new())
+}
+
+fn parse_params(node: Node, src: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if ch.kind() != "parameter_declaration" {
+            continue;
+        }
+        let ty = ch
+            .child_by_field_name("type")
+            .map(|t| text(t, src))
+            .unwrap_or_default();
+        if let Some(n) = ch.child_by_field_name("name") {
+            match n.kind() {
+                "identifier" => {
+                    map.insert(text(n, src), ty);
+                }
+                "name_list" => {
+                    let mut c2 = n.walk();
+                    for id in n.children(&mut c2) {
+                        if id.kind() == "identifier" {
+                            map.insert(text(id, src), ty.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    map
 }
 
 fn collect_method_values(node: Node, src: &[u8], self_var: &str, out: &mut Vec<String>) {
@@ -230,12 +263,18 @@ fn visit(node: Node, st: &mut State) {
                 let is_test = st.src_path.ends_with("_test.go") && name.starts_with("Test");
                 add_symbol(st, node, "fn", name, false, is_test);
                 st.caller.push(q);
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    st.locals.push(parse_params(params, st.src));
+                } else {
+                    st.locals.push(HashMap::new());
+                }
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut c = body.walk();
                     for ch in body.children(&mut c) {
                         visit(ch, st);
                     }
                 }
+                st.locals.pop();
                 st.caller.pop();
             }
             return;
@@ -249,13 +288,22 @@ fn visit(node: Node, st: &mut State) {
                     add_symbol(st, node, "fn", name.clone(), true, false);
                     let q = qual(&st.scope, &name);
                     st.caller.push(q);
-                    st.recv.push((rvar, rtype));
+                    st.recv.push((rvar.clone(), rtype.clone()));
+                    let mut scope = HashMap::new();
+                    if !rvar.is_empty() {
+                        scope.insert(rvar, rtype.clone());
+                    }
+                    if let Some(params) = node.child_by_field_name("parameters") {
+                        scope.extend(parse_params(params, st.src));
+                    }
+                    st.locals.push(scope);
                     if let Some(body) = node.child_by_field_name("body") {
                         let mut c = body.walk();
                         for ch in body.children(&mut c) {
                             visit(ch, st);
                         }
                     }
+                    st.locals.pop();
                     st.recv.pop();
                     st.caller.pop();
                     st.scope.pop();
@@ -350,6 +398,22 @@ fn visit(node: Node, st: &mut State) {
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
                         let (self_var, self_ty) = st.recv.last().cloned().unwrap_or_default();
+                        let base_ty = if receiver.is_empty()
+                            || !receiver.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                        {
+                            String::new()
+                        } else {
+                            let base = receiver.split('.').next().unwrap_or("");
+                            if base == self_var && !self_ty.is_empty() {
+                                self_ty.clone()
+                            } else {
+                                st.locals
+                                    .iter()
+                                    .rev()
+                                    .find_map(|m| m.get(base).cloned())
+                                    .unwrap_or_default()
+                            }
+                        };
                         st.calls.push(CallSite {
                             caller: caller.clone(),
                             callee,
@@ -357,6 +421,7 @@ fn visit(node: Node, st: &mut State) {
                             receiver,
                             self_var,
                             self_ty,
+                            base_ty,
                         });
                     }
                 }

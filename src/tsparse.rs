@@ -247,6 +247,7 @@ fn visit(node: Node, st: &mut State) {
                             receiver: String::new(),
                             self_var: String::new(),
                             self_ty: String::new(),
+                            base_ty: String::new(),
                         });
                     }
                 }
