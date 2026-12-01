@@ -261,6 +261,32 @@ fn reexport_namespace_split_resolves_module_and_value_paths() {
 }
 
 #[test]
+fn self_recursive_calls_get_an_edge() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-rec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join(".gitignore"), "/.carto\n").unwrap();
+    fs::write(dir.join(".carto.toml"), "languages = [\"rust\"]\n\n[repo]\nname = \"rec\"\n").unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"rec\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        "fn visit(n: u32) -> u32 {\n    if n > 0 { visit(n - 1) } else { 0 }\n}\n\nfn main() {\n    visit(3);\n}\n",
+    )
+    .unwrap();
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["deps", "symbol:src/main.rs::visit", "--in", "--type", "calls", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let froms: Vec<&str> = v["edges"].as_array().unwrap().iter().map(|e| e["from"].as_str().unwrap()).collect();
+    assert!(froms.contains(&"symbol:src/main.rs::main"), "main->visit: {froms:?}");
+    assert!(froms.contains(&"symbol:src/main.rs::visit"), "self-recursive visit->visit must not be dropped: {froms:?}");
+}
+
+#[test]
 fn ts_top_level_and_svelte_callback_calls_resolve_to_file() {
     let dir = std::env::temp_dir().join(format!("carto-fixture-ts-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

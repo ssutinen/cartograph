@@ -195,7 +195,7 @@ impl Graph {
     }
 
     pub fn add_edge(&mut self, from: &str, to: &str, kind: &str, confidence: &str, reason: Option<&str>) {
-        if from == to {
+        if from == to && kind != EDGE_CALLS {
             return;
         }
         self.edges.push(Edge {
