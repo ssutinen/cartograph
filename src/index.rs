@@ -308,6 +308,7 @@ fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String
             structs: v.structs.clone(),
             field_refs: v.field_refs.clone(),
             results: v.results.clone(),
+            import_bindings: v.import_bindings.clone(),
         });
     }
     Ok(ParsedSources {
@@ -858,7 +859,17 @@ fn link_lang_edges(
             n.extra.insert("external_deps".to_string(), json!(cur));
         }
     }
-    crate::lang::emit_calls(g, &sources.lang, &sources.all, &imports.file_imports, file_pkg, ws_fn_names)
+    let (ts_name_imports, ts_ns_imports) = crate::lang::ts_import_binding_maps(&sources.lang, &ts_set);
+    crate::lang::emit_calls(
+        g,
+        &sources.lang,
+        &sources.all,
+        &imports.file_imports,
+        file_pkg,
+        ws_fn_names,
+        &ts_name_imports,
+        &ts_ns_imports,
+    )
 }
 
 fn add_manifest_dep_edges(g: &mut Graph, manifests: &Manifests) {
@@ -1033,6 +1044,25 @@ fn add_call_edges(
                     .push((id, s.in_impl));
             }
         }
+        let mut use_bindings: Vec<(String, String, Vec<String>)> = Vec::new();
+        for u in &pf.uses {
+            if u.wildcard {
+                continue;
+            }
+            let local = u
+                .alias
+                .clone()
+                .or_else(|| u.segments.last().cloned())
+                .unwrap_or_default();
+            if local.is_empty() {
+                continue;
+            }
+            if let Some((tp, rest)) = resolve_call_path(&u.segments, &own_pkg, &fmp, &modules.crate_to_pkg) {
+                if !rest.is_empty() {
+                    use_bindings.push((local, tp, rest));
+                }
+            }
+        }
         for call in &pf.calls {
             let caller_id = if call.caller.is_empty() {
                 format!("file:{f}")
@@ -1074,11 +1104,65 @@ fn add_call_edges(
                             format!("symbol:{tf}::{qual}")
                         };
                         if g.nodes.contains_key(&tid) {
-                            g.add_edge(&caller_id, &tid, EDGE_CALLS, CONF_CERTAIN, None);
+                            match &call.reason {
+                                Some(r) => g.add_edge(&caller_id, &tid, EDGE_CALLS, CONF_INFERRED, Some(r)),
+                                None => g.add_edge(&caller_id, &tid, EDGE_CALLS, CONF_CERTAIN, None),
+                            }
                             added += 1;
                         }
                     }
                 }
+            }
+            if added == 0 && !call.method {
+                let mut resolved: Vec<String> = Vec::new();
+                for (local, tp, rest) in &use_bindings {
+                    if local != &call.callee {
+                        continue;
+                    }
+                    if let Some((tf, qual)) = resolve_crate_item(
+                        tp,
+                        rest,
+                        parsed,
+                        &modules.module_file,
+                        &modules.pkg_root_file,
+                        &modules.mod_reexports,
+                        &modules.val_reexports,
+                    ) {
+                        let is_test = parsed
+                            .get(&tf)
+                            .and_then(|tpf| tpf.symbols.iter().find(|s| s.qual == qual))
+                            .map(|s| s.is_test)
+                            .unwrap_or(false);
+                        let tid = if is_test {
+                            format!("test:{tf}::{qual}")
+                        } else {
+                            format!("symbol:{tf}::{qual}")
+                        };
+                        if g.nodes.contains_key(&tid) && !resolved.contains(&tid) {
+                            if *tp != own_pkg && !own_pkg.is_empty() {
+                                imports
+                                    .pkg_actual
+                                    .entry(own_pkg.clone())
+                                    .or_default()
+                                    .insert(tp.clone());
+                            }
+                            resolved.push(tid);
+                        }
+                    }
+                }
+                match resolved.len() {
+                    0 => {}
+                    1 => match &call.reason {
+                        Some(r) => g.add_edge(&caller_id, &resolved[0], EDGE_CALLS, CONF_INFERRED, Some(r)),
+                        None => g.add_edge(&caller_id, &resolved[0], EDGE_CALLS, CONF_CERTAIN, None),
+                    },
+                    _ => {
+                        for t in &resolved {
+                            g.add_edge(&caller_id, t, EDGE_CALLS, CONF_INFERRED, Some("use-name-match"));
+                        }
+                    }
+                }
+                added += resolved.len();
             }
             if added == 0 {
                 let empty: Vec<(String, bool)> = Vec::new();
@@ -1124,7 +1208,10 @@ fn add_call_edges(
                         added += cands.len();
                     }
                     1 if !call.method => {
-                        g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None);
+                        match &call.reason {
+                            Some(r) => g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_INFERRED, Some(r)),
+                            None => g.add_edge(&caller_id, filtered[0], EDGE_CALLS, CONF_CERTAIN, None),
+                        }
                         added += 1;
                     }
                     _ => {

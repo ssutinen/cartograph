@@ -194,7 +194,12 @@ fn run(cli: Cli) -> Result<u8, String> {
             Ok(0)
         }
         Command::Version => {
-            print_line(&json!({"name": "carto", "version": carto::version()}).to_string());
+            print_line(&json!({
+                "name": "carto",
+                "version": carto::version(),
+                "commit": carto::build_commit(),
+                "dirty": carto::build_dirty(),
+            }).to_string());
             Ok(0)
         }
     }

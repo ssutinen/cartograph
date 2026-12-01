@@ -15,3 +15,18 @@ pub mod walk;
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+pub fn build_commit() -> Option<&'static str> {
+    match option_env!("CARTO_BUILD_COMMIT") {
+        Some(c) if c != "unknown" && !c.is_empty() => Some(c),
+        _ => None,
+    }
+}
+
+pub fn build_dirty() -> Option<bool> {
+    match option_env!("CARTO_BUILD_DIRTY") {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}

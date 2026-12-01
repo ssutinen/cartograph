@@ -99,7 +99,11 @@ pub fn parse_all(
             (src.clone(), "typescript".to_string())
         };
         let tsx = f.ends_with(".tsx") || f.ends_with(".svelte");
-        parsed.insert(f.clone(), tsparse::parse_ts(f, &content, tsx));
+        let mut pf = tsparse::parse_ts(f, &content, tsx);
+        if f.ends_with(".svelte") {
+            pf.calls.extend(tsparse::svelte_markup_calls(&src));
+        }
+        parsed.insert(f.clone(), pf);
         lang_of.insert(f.clone(), lang);
     }
     Ok((parsed, lang_of))
@@ -232,6 +236,28 @@ fn go_files_in_package(g: &Graph, pkg_id: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn ts_import_binding_maps(
+    parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+) -> (HashMap<String, Vec<(String, String)>>, HashMap<String, Vec<(String, String)>>) {
+    let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut namespaces: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (f, pf) in parsed {
+        for b in &pf.import_bindings {
+            if b.source.starts_with("./") || b.source.starts_with("../") {
+                if let Some(target) = resolve_ts_import(f, &b.source, ts_files) {
+                    if b.namespace {
+                        namespaces.entry(f.clone()).or_default().push((b.local.clone(), target));
+                    } else {
+                        names.entry(f.clone()).or_default().push((b.local.clone(), target));
+                    }
+                }
+            }
+        }
+    }
+    (names, namespaces)
+}
+
 pub fn resolve_ts_import(from_file: &str, raw: &str, ts_files: &HashSet<String>) -> Option<String> {
     let dir = Path::new(from_file).parent().map(path_to_string).unwrap_or_default();
     let base = if dir.is_empty() { normalize_rel(raw) } else { normalize_rel(&format!("{dir}/{raw}")) };
@@ -290,6 +316,8 @@ pub fn emit_calls(
     file_imports: &HashMap<String, Vec<String>>,
     file_pkg: &HashMap<String, String>,
     ws_fn_names: &HashSet<String>,
+    ts_name_imports: &HashMap<String, Vec<(String, String)>>,
+    ts_ns_imports: &HashMap<String, Vec<(String, String)>>,
 ) -> HashMap<String, (u64, u64)> {
     let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
     let mut go_pkg_fns: HashMap<String, HashMap<String, Vec<(String, bool)>>> = HashMap::new();
@@ -452,8 +480,28 @@ pub fn emit_calls(
                     if added == 0 {
                         let no_imports: Vec<String> = Vec::new();
                         let imports = file_imports.get(f).unwrap_or(&no_imports);
+                        let empty_names: Vec<(String, String)> = Vec::new();
+                        let empty_ns: Vec<(String, String)> = Vec::new();
+                        let is_go = f.ends_with(".go");
+                        let name_bindings = ts_name_imports.get(f).unwrap_or(&empty_names);
+                        let ns_bindings = ts_ns_imports.get(f).unwrap_or(&empty_ns);
                         let mut cands: Vec<String> = Vec::new();
+                        let mut certain = false;
                         for tf in imports {
+                            let allowed = if is_go {
+                                true
+                            } else if call.method {
+                                ns_bindings.iter().any(|(l, t)| l == &call.receiver && t == tf)
+                            } else {
+                                let ok = name_bindings.iter().any(|(l, t)| l == &call.callee && t == tf);
+                                if ok {
+                                    certain = true;
+                                }
+                                ok
+                            };
+                            if !allowed {
+                                continue;
+                            }
                             if let Some(tpf) = all_parsed.get(tf) {
                                 for s2 in &tpf.symbols {
                                     if s2.kind == "fn" && s2.name == call.callee {
@@ -465,8 +513,12 @@ pub fn emit_calls(
                                 }
                             }
                         }
-                        for c in &cands {
-                            g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                        if cands.len() == 1 && certain && !call.method {
+                            g.add_edge(&caller_id, &cands[0], EDGE_CALLS, CONF_CERTAIN, None);
+                        } else {
+                            for c in &cands {
+                                g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                            }
                         }
                         added += cands.len();
                     }

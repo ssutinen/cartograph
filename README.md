@@ -56,6 +56,8 @@ carto query source <id> [--sources DIR]                # text of a file/doc; byt
 carto query grep <pattern> [--path PREFIX] [--limit N] # full-text over the sources cache: path:line:col + snippet (pattern is a literal substring, not a regex)
 ```
 
+Note: `.carto/sources/` keeps a copy of every indexed file as of the last `carto index`, so a plain `grep -r` from the repo root matches each file twice and can resurrect deleted files. Use `rg` or `git grep` instead — they skip `.carto` because it is gitignored.
+
 `deps` items are edges plus an `id` field naming the neighbor node reached and a `node` card
 (`label`, `signature`, `loc`, `package`); `impact` and `subgraph` items carry the same card inline,
 so one hop shows what a neighbor is. Traversal prefers semantic edges (`calls`, `imports`, `tests`,

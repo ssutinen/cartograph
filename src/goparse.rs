@@ -68,6 +68,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         structs: st.structs,
         field_refs: st.field_refs,
         results: st.results,
+        import_bindings: Vec::new(),
     }
 }
 
@@ -490,6 +491,7 @@ fn visit(node: Node, st: &mut State) {
                             self_var,
                             self_ty,
                             base_ty,
+                            reason: None,
                         });
                     }
                 }

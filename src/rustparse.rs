@@ -27,6 +27,15 @@ pub struct ParsedFile {
     pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     pub field_refs: std::collections::HashMap<String, Vec<String>>,
     pub results: std::collections::HashMap<String, Vec<String>>,
+    pub import_bindings: Vec<ImportBinding>,
+}
+
+#[derive(Clone)]
+pub struct ImportBinding {
+    pub local: String,
+    pub imported: Option<String>,
+    pub namespace: bool,
+    pub source: String,
 }
 
 #[derive(Clone)]
@@ -71,6 +80,7 @@ pub struct CallSite {
     pub self_var: String,
     pub self_ty: String,
     pub base_ty: String,
+    pub reason: Option<String>,
 }
 
 struct State<'a> {
@@ -124,6 +134,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         structs: std::collections::HashMap::new(),
         field_refs: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
+        import_bindings: Vec::new(),
     }
 }
 
@@ -301,43 +312,41 @@ fn visit(node: Node, st: &mut State) {
                 } else {
                     (raw.as_str(), tt.start_byte())
                 };
-                const ITEM_HINTS: [&str; 10] = [
-                    "mod ", "fn ", "struct ", "enum ", "impl ", "trait ", "const ", "static ", "type ", "use ",
-                ];
-                if ITEM_HINTS.iter().any(|h| inner.contains(h)) {
-                    let mut p = Parser::new();
-                    p.set_language(&tree_sitter_rust::LANGUAGE.into())
-                        .expect("rust grammar loads");
-                    if let Some(tree) = p.parse(inner.as_bytes(), None) {
-                        let mut sub = State {
-                            src: inner.as_bytes(),
-                            scope: st.scope.clone(),
-                            in_impl: st.in_impl.clone(),
-                            caller: st.caller.clone(),
-                            pending_attrs: Vec::new(),
-                            symbols: Vec::new(),
-                            modules: Vec::new(),
-                            uses: Vec::new(),
-                            pub_uses: Vec::new(),
-                            calls: Vec::new(),
-                            path_refs: Vec::new(),
-                        };
-                        visit(tree.root_node(), &mut sub);
-                        for mut s in sub.symbols {
-                            s.span.0 += off;
-                            s.span.1 += off;
-                            st.symbols.push(s);
-                        }
-                        for mut m in sub.modules {
-                            m.span.0 += off;
-                            m.span.1 += off;
-                            st.modules.push(m);
-                        }
-                        st.uses.extend(sub.uses);
-                        st.pub_uses.extend(sub.pub_uses);
-                        st.calls.extend(sub.calls);
-                        st.path_refs.extend(sub.path_refs);
+                let mut p = Parser::new();
+                p.set_language(&tree_sitter_rust::LANGUAGE.into())
+                    .expect("rust grammar loads");
+                if let Some(tree) = p.parse(inner.as_bytes(), None) {
+                    let mut sub = State {
+                        src: inner.as_bytes(),
+                        scope: st.scope.clone(),
+                        in_impl: st.in_impl.clone(),
+                        caller: st.caller.clone(),
+                        pending_attrs: Vec::new(),
+                        symbols: Vec::new(),
+                        modules: Vec::new(),
+                        uses: Vec::new(),
+                        pub_uses: Vec::new(),
+                        calls: Vec::new(),
+                        path_refs: Vec::new(),
+                    };
+                    visit(tree.root_node(), &mut sub);
+                    for mut s in sub.symbols {
+                        s.span.0 += off;
+                        s.span.1 += off;
+                        st.symbols.push(s);
                     }
+                    for mut m in sub.modules {
+                        m.span.0 += off;
+                        m.span.1 += off;
+                        st.modules.push(m);
+                    }
+                    st.uses.extend(sub.uses);
+                    st.pub_uses.extend(sub.pub_uses);
+                    for mut call in sub.calls {
+                        call.reason = Some("macro-body".to_string());
+                        st.calls.push(call);
+                    }
+                    st.path_refs.extend(sub.path_refs);
                 }
             }
             return;
@@ -522,6 +531,7 @@ fn visit(node: Node, st: &mut State) {
                         self_var: String::new(),
                         self_ty: String::new(),
                         base_ty: String::new(),
+                        reason: None,
                     });
                 }
             }
