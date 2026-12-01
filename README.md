@@ -51,7 +51,7 @@ carto query coupling [--top N]                         # fan-in/fan-out + instab
 carto query cochange [--min N] [--top N]               # file pairs that commit together (from git history, stored at index time)
 carto query dupes [--min-loc N] [--threshold F] [--limit N]       # near-duplicate symbol bodies via token-set similarity over the sources cache
 carto query observed <id>                              # execution evidence for a node/edge from observed.db (hits, spans, provenance)
-carto query drift [--all]                              # actual-vs-possible diff: possible_not_observed / observed_not_provable / stale_evidence
+carto query drift [--all]                              # actual-vs-possible diff: possible_not_observed (+edges) / observed_not_provable / stale_evidence
 carto query coverage <id> --observed                   # tests that demonstrably executed the node (falls back to static without evidence)
 carto query stats                                      # one-glance graph overview
 carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges

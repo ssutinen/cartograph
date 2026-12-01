@@ -125,6 +125,9 @@ fn trace_pipeline_record_merge_query() {
     assert!(!pno.contains(&"symbol:crates/cap-alpha/src/lib.rs::abi"), "cap-alpha is not test-reachable; default drift excludes it: {pno:?}");
     let onp: Vec<String> = v["observed_not_provable"]["items"].as_array().unwrap().iter().map(|x| x.to_string()).collect();
     assert!(onp.iter().any(|x| x.contains("symbol:crates/ghost/src/lib.rs::phantom")), "ghost in observed_not_provable: {onp:?}");
+    let pnoe: Vec<String> = v["possible_not_observed_edges"]["items"].as_array().unwrap().iter().map(|x| format!("{}->{}", x["from"].as_str().unwrap(), x["to"].as_str().unwrap())).collect();
+    assert!(pnoe.iter().any(|e| e == "symbol:crates/alpha/src/lib.rs::run->symbol:crates/beta/src/lib.rs::go"), "static edge never fired: {pnoe:?}");
+    assert!(!pnoe.iter().any(|e| e == "symbol:crates/alpha/src/lib.rs::run->symbol:crates/alpha/src/util.rs::helper"), "observed edge not flagged: {pnoe:?}");
     assert_eq!(v["stale_evidence"]["count"], 0, "sessions merged at current HEAD are fresh: {v}");
 
     let o = query(&graph, &["drift", "--all", "--json"]);
@@ -295,6 +298,7 @@ fn trace_adapt_llvm_cov_and_evidence_uncertainty() {
     assert!(pno.contains(&"symbol:crates/beta/src/lib.rs::go"), "go still unobserved: {pno:?}");
     let onp: Vec<String> = v["observed_not_provable"]["items"].as_array().unwrap().iter().map(|x| x.to_string()).collect();
     assert!(onp.iter().any(|x| x.contains("ghost_fn")), "ran-but-not-in-graph lands in observed_not_provable: {onp:?}");
+    assert!(v["possible_not_observed_edges"]["label"].as_str().unwrap().contains("no call-level evidence"), "execute-only sessions say edge drift is not computable: {v}");
 
     let o = query(&graph, &["coverage", "symbol:crates/alpha/src/lib.rs::run", "--observed", "--json"]);
     assert_eq!(o.status.code(), Some(1), "no per-test spans -> empty result, but doc still printed");

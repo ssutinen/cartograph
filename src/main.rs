@@ -237,6 +237,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     None => query::Resp::one(serde_json::json!({
                         "scope": {"sessions": 0, "label": "no observed.db present (run `carto trace merge` first)"},
                         "possible_not_observed": {"count": 0, "items": []},
+                        "possible_not_observed_edges": {"count": 0, "items": [], "label": "no-evidence"},
                         "observed_not_provable": {"count": 0, "items": []},
                         "stale_evidence": {"count": 0, "items": []},
                     })),
