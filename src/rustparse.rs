@@ -269,6 +269,53 @@ fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, is_test: boo
 
 fn visit(node: Node, st: &mut State) {
     match node.kind() {
+        "macro_invocation" => {
+            let mut c = node.walk();
+            if let Some(tt) = node.children(&mut c).find(|ch| ch.kind() == "token_tree") {
+                let raw = text(tt, st.src);
+                let bytes = raw.as_bytes();
+                let (inner, off) = if bytes.len() >= 2 && bytes[0] == b'{' && bytes[bytes.len() - 1] == b'}' {
+                    (&raw[1..raw.len() - 1], tt.start_byte() + 1)
+                } else {
+                    (raw.as_str(), tt.start_byte())
+                };
+                const ITEM_HINTS: [&str; 10] = [
+                    "mod ", "fn ", "struct ", "enum ", "impl ", "trait ", "const ", "static ", "type ", "use ",
+                ];
+                if ITEM_HINTS.iter().any(|h| inner.contains(h)) {
+                    let mut p = Parser::new();
+                    p.set_language(&tree_sitter_rust::LANGUAGE.into())
+                        .expect("rust grammar loads");
+                    if let Some(tree) = p.parse(inner.as_bytes(), None) {
+                        let mut sub = State {
+                            src: inner.as_bytes(),
+                            scope: st.scope.clone(),
+                            in_impl: st.in_impl.clone(),
+                            caller: st.caller.clone(),
+                            pending_attrs: Vec::new(),
+                            symbols: Vec::new(),
+                            modules: Vec::new(),
+                            uses: Vec::new(),
+                            calls: Vec::new(),
+                        };
+                        visit(tree.root_node(), &mut sub);
+                        for mut s in sub.symbols {
+                            s.span.0 += off;
+                            s.span.1 += off;
+                            st.symbols.push(s);
+                        }
+                        for mut m in sub.modules {
+                            m.span.0 += off;
+                            m.span.1 += off;
+                            st.modules.push(m);
+                        }
+                        st.uses.extend(sub.uses);
+                        st.calls.extend(sub.calls);
+                    }
+                }
+            }
+            return;
+        }
         "attribute_item" => {
             if let Some(t) = attr_text(node, st.src) {
                 st.pending_attrs.push(t);
