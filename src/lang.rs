@@ -188,16 +188,20 @@ fn resolve_receiver_type(
     call: &crate::rustparse::CallSite,
     structs: &HashMap<String, HashMap<String, String>>,
 ) -> ReceiverTy {
-    if call.self_ty.is_empty() || call.receiver.is_empty() {
+    if call.receiver.is_empty() || call.base_ty.is_empty() {
         return ReceiverTy::Unknown;
     }
     let parts: Vec<&str> = call.receiver.split('.').collect();
-    if parts.first() != Some(&call.self_var.as_str()) {
-        return ReceiverTy::Unknown;
-    }
+    let base_ty = normalize_go_type(&call.base_ty);
     match parts.len() {
-        1 => ReceiverTy::Local(call.self_ty.clone()),
-        2 => match structs.get(&call.self_ty).and_then(|fields| fields.get(parts[1])) {
+        1 => {
+            if call.base_ty.contains('.') {
+                ReceiverTy::External(String::new())
+            } else {
+                ReceiverTy::Local(base_ty)
+            }
+        }
+        2 => match structs.get(&base_ty).and_then(|fields| fields.get(parts[1])) {
             Some(t) if t.contains('.') => ReceiverTy::External(parts[1].to_string()),
             Some(t) => ReceiverTy::Local(normalize_go_type(t)),
             None => ReceiverTy::Unknown,
@@ -274,8 +278,9 @@ pub fn emit_calls(
                         continue;
                     }
                     ReceiverTy::External(field) => {
-                        if let Some(names) = field_refs.get(&format!("{}.{}", call.self_ty, field)) {
-                            if let Some(by_method) = type_methods.get(&call.self_ty) {
+                        let owner = normalize_go_type(&call.base_ty);
+                        if let Some(names) = field_refs.get(&format!("{}.{}", owner, field)) {
+                            if let Some(by_method) = type_methods.get(&owner) {
                                 for name in names {
                                     if let Some(ids) = by_method.get(name) {
                                         for c in ids {

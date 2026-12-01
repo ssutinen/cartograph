@@ -53,6 +53,7 @@ pub struct CallSite {
     pub receiver: String,
     pub self_var: String,
     pub self_ty: String,
+    pub base_ty: String,
 }
 
 struct State<'a> {
@@ -485,6 +486,7 @@ fn visit(node: Node, st: &mut State) {
                             receiver: String::new(),
                             self_var: String::new(),
                             self_ty: String::new(),
+                            base_ty: String::new(),
                         });
                     }
                 }
