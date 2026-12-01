@@ -443,7 +443,7 @@ pub fn svelte_markup_calls(src: &[u8]) -> Vec<CallSite> {
                 continue;
             }
         }
-        i += 1;
+        i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     calls
 }
