@@ -44,7 +44,8 @@ carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b> [--type imports,calls] [--max-paths N]
 carto query subgraph <id> [--type ...]                  # used-subgraph + dead weight
 carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
-carto query coverage <id>                             # test nodes covering a symbol (tests edges) or file
+carto query coverage <id>                             # test nodes covering a symbol (tests edges, plus tests of transitive callers) or file
+carto query suggest <id> [--limit N]                  # ranked refactor suggestions for a node: smells, dupes, cochange, coverage, blast radius
 carto query smells [--min-complexity N] [--min-loc N] [--top N]   # long-method / god-file smell detection
 carto query coupling [--top N]                         # fan-in/fan-out + instability per package/file (imports edges)
 carto query cochange [--min N] [--top N]               # file pairs that commit together (from git history, stored at index time)

@@ -149,6 +149,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                 query::Verb::Dupes { min_loc, threshold, limit } => {
                     query::dupes(&db, &sources, *min_loc, *threshold, *limit)?
                 }
+                query::Verb::Suggest { id, limit } => query::suggest(&db, &sources, id, *limit)?,
                 query::Verb::Diff { a, b } => {
                     let da = load_db(a)?;
                     let db2 = load_db(b)?;

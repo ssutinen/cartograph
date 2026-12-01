@@ -3,7 +3,7 @@ use super::Resp;
 use crate::model::*;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) fn node(db: &Connection, id: &str) -> Result<Resp, String> {
     require(db, id)?;
@@ -221,6 +221,25 @@ pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
     for e in edge_rows(db, id, "in", &[EDGE_TESTS.to_string()])? {
         test_ids.insert(e.from.clone());
     }
+    let direct = test_ids.len();
+    let mut reachable: HashSet<String> = HashSet::from([id.to_string()]);
+    let mut frontier = vec![id.to_string()];
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for cur in &frontier {
+            for e in edge_rows(db, cur, "in", &[EDGE_CALLS.to_string()])? {
+                if reachable.insert(e.from.clone()) {
+                    next.push(e.from);
+                }
+            }
+        }
+        frontier = next;
+    }
+    for r in &reachable {
+        for e in edge_rows(db, r, "in", &[EDGE_TESTS.to_string()])? {
+            test_ids.insert(e.from.clone());
+        }
+    }
     if let Some(v) = node_doc(db, id)? {
         if v.get("kind").and_then(|k| k.as_str()) == Some(KIND_FILE) {
             if let Some(path) = v.get("path").and_then(|p| p.as_str()) {
@@ -243,7 +262,7 @@ pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
         .map(|t| card(db, &mut cache, t))
         .collect::<Result<Vec<_>, String>>()?;
     let list: Vec<String> = test_ids.into_iter().collect();
-    let doc = json!({"id": id, "count": list.len(), "tests": list});
+    let doc = json!({"id": id, "count": list.len(), "direct": direct, "tests": list});
     Ok(Resp { items, doc: Some(doc) })
 }
 

@@ -1,3 +1,4 @@
+use super::common::{get_meta, node_doc};
 use super::Resp;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -162,6 +163,85 @@ pub(crate) fn cochange(db: &Connection, min: u64, top: usize) -> Result<Resp, St
         items: items.clone(),
         doc: Some(doc),
     })
+}
+
+pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize) -> Result<Resp, String> {
+    super::common::require(db, id)?;
+    let mut suggestions: Vec<Value> = Vec::new();
+
+    let doc_v = node_doc(db, id)?.expect("node exists");
+    let kind = doc_v.get("kind").and_then(|k| k.as_str()).unwrap_or_default().to_string();
+    let loc = doc_v.get("loc").and_then(|l| l.as_u64()).unwrap_or(0);
+    let cx = doc_v.get("complexity").and_then(|c| c.as_u64()).unwrap_or(0);
+    let path = doc_v.get("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
+    if (kind == "symbol" || kind == "test") && (cx >= 20 || loc >= 120) {
+        suggestions.push(json!({"kind": "long-method", "detail": format!("cx={cx} loc={loc}"), "severity": cx + loc / 10}));
+    }
+    if (kind == "file" || kind == "module") && (cx >= 100 || loc >= 600) {
+        suggestions.push(json!({"kind": "god-file", "detail": format!("cx={cx} loc={loc}"), "severity": cx + loc / 10}));
+    }
+
+    let dupe_pairs = dupes(db, sources, 8, 0.5, 200)?;
+    let mut dupe_hits: Vec<Value> = Vec::new();
+    for p in dupe_pairs.items {
+        let a = p["a"].as_str().unwrap_or_default();
+        let b = p["b"].as_str().unwrap_or_default();
+        if a == id || b == id {
+            let other = if a == id { b } else { a };
+            let sim = p["similarity"].as_f64().unwrap_or(0.0);
+            suggestions.push(json!({"kind": "duplicate", "with": other, "similarity": sim, "severity": (sim * 100.0) as u64}));
+            dupe_hits.push(json!({"with": other, "similarity": sim}));
+        }
+    }
+
+    if let Ok(raw) = get_meta(db, "cochange") {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+            let mut partners: Vec<Value> = Vec::new();
+            for p in arr {
+                let a = p.get("a").and_then(|x| x.as_str()).unwrap_or_default();
+                let b = p.get("b").and_then(|x| x.as_str()).unwrap_or_default();
+                let c = p.get("commits").and_then(|x| x.as_u64()).unwrap_or(0);
+                if (a == path || b == path) && c >= 2 {
+                    let other = if a == path { b } else { a };
+                    partners.push(json!({"with": other, "commits": c}));
+                }
+            }
+            partners.sort_by(|x, y| y["commits"].as_u64().cmp(&x["commits"].as_u64()));
+            for p in partners.iter().take(5) {
+                suggestions.push(json!({"kind": "cochange", "with": p["with"], "commits": p["commits"], "severity": p["commits"].as_u64().unwrap_or(0) * 5}));
+            }
+        }
+    }
+
+    let cov = crate::query::simple::coverage(db, id)?;
+    let cov_count = cov.doc.as_ref().and_then(|d| d.get("count")).and_then(|c| c.as_u64()).unwrap_or(0);
+    if cov_count == 0 && (kind == "symbol" || kind == "test") {
+        suggestions.push(json!({"kind": "no-coverage", "detail": "no tests reach this symbol (even transitively)", "severity": 50}));
+    }
+
+    let imp = crate::query::traverse::impact(db, id, &[], "both")?;
+    let impact_size = imp.doc.as_ref().and_then(|d| d.get("set")).and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
+    if impact_size > 30 {
+        suggestions.push(json!({"kind": "wide-blast-radius", "detail": format!("{impact_size} nodes impacted"), "severity": (impact_size / 5) as u64}));
+    }
+
+    suggestions.sort_by(|a, b| {
+        b["severity"].as_u64().cmp(&a["severity"].as_u64())
+            .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
+    });
+    suggestions.truncate(limit);
+    let items = suggestions.clone();
+    let doc = json!({
+        "id": id,
+        "kind": kind,
+        "complexity": cx,
+        "loc": loc,
+        "coverageTests": cov_count,
+        "impactSet": impact_size,
+        "count": items.len(),
+        "suggestions": items,
+    });
+    Ok(Resp { items, doc: Some(doc) })
 }
 
 fn token_set(text: &str) -> BTreeSet<String> {

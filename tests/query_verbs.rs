@@ -336,6 +336,21 @@ fn query_ux_suggestions_coverage_external_and_empty() {
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     assert!(v["count"].as_u64().unwrap() >= 1, "file coverage finds tests in file: {v}");
 
+    let o = query(&graph, &["coverage", "symbol:crates/alpha/src/util.rs::helper", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let tests: Vec<&str> = v["tests"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(v["direct"], 0, "helper has no direct tests edge: {v}");
+    assert!(tests.contains(&"test:crates/alpha/src/lib.rs::test_run"),
+        "transitive coverage: test_run covers helper via run->helper call: {tests:?}");
+
+    let o = query(&graph, &["suggest", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["id"], "symbol:crates/alpha/src/lib.rs::run");
+    assert!(v["coverageTests"].as_u64().unwrap() >= 1, "suggest reports coverage: {v}");
+    assert!(v["suggestions"].as_array().unwrap().iter().all(|s| s["kind"].is_string()), "suggestions: {v}");
+
     let o = query(&graph, &["deps", "file:crates/alpha/src/lib.rs", "--external", "--json"]);
     assert_eq!(o.status.code(), Some(0));
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
