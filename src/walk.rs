@@ -15,6 +15,10 @@ pub struct Discovered {
 
 const HARD_SKIP_COMPONENTS: [&str; 4] = [".git", "target", "node_modules", ".carto"];
 
+pub fn is_ignored_pub(rel: &str, cfg: &CartoConfig) -> bool {
+    is_ignored(rel, cfg)
+}
+
 fn is_ignored(rel: &str, cfg: &CartoConfig) -> bool {
     for comp in rel.split('/') {
         if HARD_SKIP_COMPONENTS.contains(&comp) {

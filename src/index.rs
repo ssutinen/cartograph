@@ -23,6 +23,7 @@ struct Inputs {
     cochange: Vec<(String, String, u64)>,
     disc: Discovered,
     manifests: Manifests,
+    ts_aliases: Vec<crate::tsconfig::TsAlias>,
 }
 
 struct ParsedSources {
@@ -161,6 +162,7 @@ fn load_inputs(root: &Path, config_path: Option<&Path>) -> Result<Inputs, String
     let cochange = churn::cochange_map(root);
     let disc = walk::discover(root, &cfg)?;
     let manifests = manifest::parse(root, &disc)?;
+    let ts_aliases = crate::tsconfig::collect_aliases(root, &cfg);
     Ok(Inputs {
         cfg,
         git,
@@ -168,6 +170,7 @@ fn load_inputs(root: &Path, config_path: Option<&Path>) -> Result<Inputs, String
         cochange,
         disc,
         manifests,
+        ts_aliases,
     })
 }
 
@@ -849,6 +852,7 @@ fn link_lang_edges(
         &mut imports.file_imports,
         &mut imports.pkg_actual,
         &mut externals_lang,
+        &inputs.ts_aliases,
     );
     for (pkg, exts) in externals_lang {
         if let Some(n) = g.nodes.get_mut(&pkg) {
@@ -859,7 +863,8 @@ fn link_lang_edges(
             n.extra.insert("external_deps".to_string(), json!(cur));
         }
     }
-    let (ts_name_imports, ts_ns_imports) = crate::lang::ts_import_binding_maps(&sources.lang, &ts_set);
+    let (ts_name_imports, ts_ns_imports) =
+        crate::lang::ts_import_binding_maps(&sources.lang, &ts_set, &inputs.ts_aliases);
     crate::lang::emit_calls(
         g,
         &sources.lang,
