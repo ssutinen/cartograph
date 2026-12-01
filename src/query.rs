@@ -1,8 +1,10 @@
+mod analysis;
 mod common;
 mod io;
 mod simple;
 mod traverse;
 
+pub use analysis::dupes;
 pub use io::{diff, grep, source};
 
 use rusqlite::Connection;
@@ -20,6 +22,9 @@ pub enum Verb {
     Subgraph { id: String, types: Vec<String> },
     List { kind: Option<String>, package: Option<String>, limit: usize },
     Coverage { id: String },
+    Smells { min_complexity: u64, min_loc: u64, top: usize },
+    Coupling { top: usize },
+    Cochange { min: u64, top: usize },
     Stats,
 }
 
@@ -49,6 +54,9 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Subgraph { id, types } => traverse::subgraph(db, id, types),
         Verb::List { kind, package, limit } => simple::list(db, kind.as_deref(), package.as_deref(), *limit),
         Verb::Coverage { id } => simple::coverage(db, id),
+        Verb::Smells { min_complexity, min_loc, top } => analysis::smells(db, *min_complexity, *min_loc, *top),
+        Verb::Coupling { top } => analysis::coupling(db, *top),
+        Verb::Cochange { min, top } => analysis::cochange(db, *min, *top),
         Verb::Stats => simple::stats(db),
     }
 }

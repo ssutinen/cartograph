@@ -4,7 +4,7 @@ use crate::manifest::{self, Manifests};
 use crate::model::*;
 use crate::rustparse::{self, ParsedFile};
 use crate::walk::{self, Discovered};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,6 +20,7 @@ struct Inputs {
     cfg: CartoConfig,
     git: GitInfo,
     churn: HashMap<String, (u64, Option<String>)>,
+    cochange: Vec<(String, String, u64)>,
     disc: Discovered,
     manifests: Manifests,
 }
@@ -113,7 +114,7 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     g.finalize_edges();
     g.compute_summaries();
 
-    let (graph_path, out_dir) = write_outputs(&g, &root, out_dir, &inputs.disc)?;
+    let (graph_path, out_dir) = write_outputs(&g, &root, out_dir, &inputs.disc, &inputs.cochange)?;
     Ok(IndexOutcome {
         seconds: t0.elapsed().as_secs_f64(),
         graph: g,
@@ -129,12 +130,14 @@ fn load_inputs(root: &Path, config_path: Option<&Path>) -> Result<Inputs, String
     };
     let git = churn::git_info(root);
     let churn = churn::churn_map(root);
+    let cochange = churn::cochange_map(root);
     let disc = walk::discover(root, &cfg)?;
     let manifests = manifest::parse(root, &disc)?;
     Ok(Inputs {
         cfg,
         git,
         churn,
+        cochange,
         disc,
         manifests,
     })
@@ -934,10 +937,23 @@ fn write_outputs(
     root: &Path,
     out_dir: &Path,
     disc: &Discovered,
+    cochange: &[(String, String, u64)],
 ) -> Result<(PathBuf, PathBuf), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let graph_path = out_dir.join("graph.db");
     g.to_db(&graph_path).map_err(|e| format!("write graph: {e}"))?;
+    {
+        let conn = rusqlite::Connection::open(&graph_path).map_err(|e| format!("open {}: {e}", graph_path.display()))?;
+        let pairs: Vec<Value> = cochange
+            .iter()
+            .map(|(a, b, c)| json!({"a": a, "b": b, "commits": c}))
+            .collect();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('cochange', ?1)",
+            rusqlite::params![serde_json::to_string(&pairs).map_err(|e| e.to_string())?],
+        )
+        .map_err(|e| format!("write cochange meta: {e}"))?;
+    }
     let sources_dir = out_dir.join("sources");
     for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).chain(disc.docs.iter()) {
         let dest = sources_dir.join(f);
