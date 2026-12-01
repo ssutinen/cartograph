@@ -9,7 +9,7 @@ pub enum Verb {
     Impact { id: String, types: Vec<String>, direction: String },
     Cycles { min: usize, file: bool },
     Hotspots { top: usize },
-    Trace { a: String, b: String, max_paths: usize },
+    Trace { a: String, b: String, max_paths: usize, types: Vec<String> },
     Subgraph { id: String },
     List { kind: Option<String>, package: Option<String>, limit: usize },
     Stats,
@@ -37,7 +37,7 @@ pub fn execute(graph: &Graph, verb: &Verb) -> Result<Resp, String> {
         Verb::Impact { id, types, direction } => impact(graph, id, types, direction),
         Verb::Cycles { min, file } => cycles(graph, *min, *file),
         Verb::Hotspots { top } => hotspots(graph, *top),
-        Verb::Trace { a, b, max_paths } => trace(graph, a, b, *max_paths),
+        Verb::Trace { a, b, max_paths, types } => trace(graph, a, b, *max_paths, types),
         Verb::Subgraph { id } => subgraph(graph, id),
         Verb::List { kind, package, limit } => list(graph, kind.as_deref(), package.as_deref(), *limit),
         Verb::Stats => stats(graph),
@@ -189,15 +189,15 @@ fn node(graph: &Graph, id: &str) -> Result<Resp, String> {
 
 fn deps(graph: &Graph, id: &str, dir: &str, types: &[String], depth: usize) -> Result<Resp, String> {
     require(graph, id)?;
-    let mut seen_edges: BTreeMap<(String, String, String), &Edge> = BTreeMap::new();
+    let mut seen_edges: BTreeMap<(String, String, String), (&Edge, String)> = BTreeMap::new();
     let mut nodes: HashSet<String> = HashSet::from([id.to_string()]);
     let mut frontier = vec![id.to_string()];
     for _ in 0..depth.max(1) {
         let mut next = Vec::new();
         for cur in &frontier {
             for e in graph.edges_of(cur, dir, &types.to_vec()) {
-                seen_edges.insert((e.from.clone(), e.kind.clone(), e.to.clone()), e);
                 let other = if e.from == *cur { e.to.clone() } else { e.from.clone() };
+                seen_edges.insert((e.from.clone(), e.kind.clone(), e.to.clone()), (e, other.clone()));
                 if nodes.insert(other.clone()) {
                     next.push(other);
                 }
@@ -207,7 +207,11 @@ fn deps(graph: &Graph, id: &str, dir: &str, types: &[String], depth: usize) -> R
     }
     let edges: Vec<Value> = seen_edges
         .values()
-        .map(|e| serde_json::to_value(*e).expect("edge serializes"))
+        .map(|(e, other)| {
+            let mut v = serde_json::to_value(*e).expect("edge serializes");
+            v["id"] = json!(other);
+            v
+        })
         .collect();
     let mut node_list: Vec<String> = nodes.into_iter().collect();
     node_list.sort();
@@ -399,11 +403,14 @@ fn hotspots(graph: &Graph, top: usize) -> Result<Resp, String> {
     })
 }
 
-fn trace(graph: &Graph, a: &str, b: &str, max_paths: usize) -> Result<Resp, String> {
+fn trace(graph: &Graph, a: &str, b: &str, max_paths: usize, types: &[String]) -> Result<Resp, String> {
     require(graph, a)?;
     require(graph, b)?;
     let mut adj: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for e in &graph.edges {
+        if !types.is_empty() && !types.iter().any(|t| t == &e.kind) {
+            continue;
+        }
         adj.entry(e.from.clone())
             .or_default()
             .push((e.to.clone(), e.kind.clone()));
@@ -476,6 +483,40 @@ fn trace(graph: &Graph, a: &str, b: &str, max_paths: usize) -> Result<Resp, Stri
         items,
         doc: Some(doc),
     })
+}
+
+pub fn source(graph: &Graph, id: &str, sources: &std::path::Path) -> Result<Resp, String> {
+    require(graph, id)?;
+    let n = &graph.nodes[id];
+    if !matches!(n.kind.as_str(), KIND_FILE | KIND_DOC | KIND_SYMBOL | KIND_TEST | KIND_MODULE) {
+        return Ok(Resp { items: Vec::new(), doc: None });
+    }
+    let path = match &n.path {
+        Some(p) => p.clone(),
+        None => return Ok(Resp { items: Vec::new(), doc: None }),
+    };
+    let full = sources.join(&path);
+    let text = std::fs::read_to_string(&full)
+        .map_err(|e| format!("read source {}: {e} (run `carto index`, or pass --sources)", full.display()))?;
+    let body = match n.span {
+        Some((a, b)) => {
+            let bytes = text.as_bytes();
+            let lo = (a as usize).min(bytes.len());
+            let hi = (b as usize).min(bytes.len()).max(lo);
+            String::from_utf8_lossy(&bytes[lo..hi]).to_string()
+        }
+        None => text,
+    };
+    let v = json!({
+        "id": id,
+        "kind": n.kind,
+        "path": path,
+        "span": n.span,
+        "loc": n.loc,
+        "bytes": body.len(),
+        "text": body,
+    });
+    Ok(Resp::one(v))
 }
 
 fn subgraph(graph: &Graph, id: &str) -> Result<Resp, String> {

@@ -403,3 +403,117 @@ fn html_writes_self_contained_bundle() {
     assert!(!html.contains("<script src"), "no external scripts");
     assert!(!html.contains("<link "), "no external stylesheets");
 }
+
+fn nested_fixture_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-{}-{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "[repo]\nname = \"nested\"\nlanguages = [\"rust\"]\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/app\"]\n"),
+        ("crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/app/src/lib.rs",
+            "pub mod outer;\nuse crate::outer::inner::f;\n\npub fn root() -> u32 {\n    f()\n}\n",
+        ),
+        ("crates/app/src/outer/mod.rs", "mod inner;\n"),
+        (
+            "crates/app/src/outer/inner.rs",
+            "mod deep;\nuse crate::outer::inner::deep::g;\n\npub fn f() -> u32 {\n    g()\n}\n",
+        ),
+        ("crates/app/src/outer/inner/deep.rs", "pub fn g() -> u32 {\n    1\n}\n"),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    dir
+}
+
+#[test]
+fn nested_mod_rs_modules_form_a_forest() {
+    let dir = nested_fixture_dir("nested");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let mut cmd = carto();
+    cmd.args(["validate", "--graph"]).arg(graph.join("graph.json"));
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "validate must pass on mod.rs nesting: {}", String::from_utf8_lossy(&o.stdout));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    for c in report["checks"].as_array().unwrap() {
+        assert_eq!(c["ok"], true, "check {} failed: {:?}", c["name"], c["violations"]);
+    }
+
+    for mid in [
+        "module:crates/app/src/lib.rs::outer",
+        "module:crates/app/src/outer/mod.rs::inner",
+        "module:crates/app/src/outer/inner.rs::deep",
+    ] {
+        let o = query(&graph, &["node", mid]);
+        assert_eq!(o.status.code(), Some(0), "module node {mid} must exist: {}", String::from_utf8_lossy(&o.stdout));
+    }
+
+    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner.rs", "--in", "--type", "contains"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("\"from\":\"module:crates/app/src/outer/mod.rs::inner\""), "inner.rs contained by its module: {text}");
+
+    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner/deep.rs", "--in", "--type", "contains"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("\"from\":\"module:crates/app/src/outer/inner.rs::deep\""), "deep.rs contained by its module: {text}");
+
+    let o = query(&graph, &["deps", "symbol:crates/app/src/lib.rs::root", "--out", "--type", "calls", "--depth", "2", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let tos: Vec<&str> = v["edges"].as_array().unwrap().iter().filter_map(|e| e["to"].as_str()).collect();
+    assert!(tos.contains(&"symbol:crates/app/src/outer/inner.rs::f"), "root->f: {tos:?}");
+    assert!(tos.contains(&"symbol:crates/app/src/outer/inner/deep.rs::g"), "f->g through nested mod: {tos:?}");
+}
+
+#[test]
+fn query_source_trace_type_and_deps_id() {
+    let dir = fixture_dir("agent");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["source", "file:crates/alpha/src/lib.rs"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["text"].as_str().unwrap().contains("pub fn run()"), "whole file text: {v}");
+
+    let o = query(&graph, &["source", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let t = v["text"].as_str().unwrap();
+    assert!(t.contains("helper() + go()"), "symbol span slice: {t}");
+    assert!(!t.contains("mod util"), "symbol slice must not be the whole file: {t}");
+
+    let o = query(&graph, &["source", "package:alpha"]);
+    assert_eq!(o.status.code(), Some(1), "node without source text -> exit 1");
+    let o = query(&graph, &["source", "bogus:x"]);
+    assert_eq!(o.status.code(), Some(2), "unknown node -> exit 2");
+
+    let o = query(&graph, &["deps", "package:alpha", "--type", "imports"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!(v.get("id").is_some(), "deps items carry id: {line}");
+    }
+    assert!(text.contains("\"id\":\"package:beta\""), "neighbor id present: {text}");
+
+    let o = query(&graph, &["trace", "file:crates/alpha/src/lib.rs", "file:crates/beta/src/lib.rs", "--type", "imports", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let paths = v["paths"].as_array().unwrap();
+    assert!(!paths.is_empty(), "import path alpha->beta expected: {v}");
+    for p in paths {
+        for k in p["edge_kinds"].as_array().unwrap() {
+            assert_eq!(k.as_str().unwrap(), "imports", "trace --type must filter edge kinds: {p}");
+        }
+    }
+}
