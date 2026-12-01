@@ -214,9 +214,10 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
                         .or_insert_with(|| target.clone());
                     mod_node_of_file
                         .entry(target.clone())
-                        .or_insert_with(|| format!("module:{f}::{child_mp}"));
-                    if !file_modpath.contains_key(&target) {
-                        file_modpath.insert(target.clone(), (pkg.clone(), child_mp));
+                        .or_insert_with(|| format!("module:{f}::{}", m.qual));
+                    let entry = (pkg.clone(), child_mp);
+                    if file_modpath.get(&target) != Some(&entry) {
+                        file_modpath.insert(target.clone(), entry);
                         changed = true;
                     }
                 }
