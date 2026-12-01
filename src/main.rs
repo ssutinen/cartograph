@@ -57,6 +57,8 @@ struct QueryArgs {
     graph: PathBuf,
     #[arg(long, global = true)]
     json: bool,
+    #[arg(long, global = true)]
+    sources: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -104,8 +106,11 @@ enum Verb {
         b: String,
         #[arg(long, default_value_t = 10)]
         max_paths: usize,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
     },
     Subgraph { id: String },
+    Source { id: String },
     List {
         #[arg(long)]
         kind: Option<String>,
@@ -194,8 +199,29 @@ fn run(cli: Cli) -> Result<u8, String> {
                 }
                 Verb::Cycles { min, file } => query::Verb::Cycles { min, file },
                 Verb::Hotspots { top } => query::Verb::Hotspots { top },
-                Verb::Trace { a, b, max_paths } => query::Verb::Trace { a, b, max_paths },
+                Verb::Trace { a, b, max_paths, types } => query::Verb::Trace { a, b, max_paths, types },
                 Verb::Subgraph { id } => query::Verb::Subgraph { id },
+                Verb::Source { id } => {
+                    let sources = args.sources.clone().unwrap_or_else(|| {
+                        args.graph
+                            .parent()
+                            .map(|p| p.join("sources"))
+                            .unwrap_or_else(|| PathBuf::from(".carto/sources"))
+                    });
+                    let resp = query::source(&g, &id, &sources)?;
+                    if resp.items.is_empty() {
+                        return Ok(1);
+                    }
+                    if args.json {
+                        let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
+                        print_line(&serde_json::to_string_pretty(&doc).unwrap());
+                    } else {
+                        for item in &resp.items {
+                            print_line(&serde_json::to_string(item).unwrap());
+                        }
+                    }
+                    return Ok(0);
+                }
                 Verb::List { kind, package, limit } => query::Verb::List { kind, package, limit },
                 Verb::Stats => query::Verb::Stats,
                 Verb::Diff { .. } => {

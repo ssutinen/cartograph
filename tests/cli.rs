@@ -474,3 +474,46 @@ fn nested_mod_rs_modules_form_a_forest() {
     assert!(tos.contains(&"symbol:crates/app/src/outer/inner/deep.rs::g"), "f->g through nested mod: {tos:?}");
 }
 
+#[test]
+fn query_source_trace_type_and_deps_id() {
+    let dir = fixture_dir("agent");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+
+    let o = query(&graph, &["source", "file:crates/alpha/src/lib.rs"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["text"].as_str().unwrap().contains("pub fn run()"), "whole file text: {v}");
+
+    let o = query(&graph, &["source", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let t = v["text"].as_str().unwrap();
+    assert!(t.contains("helper() + go()"), "symbol span slice: {t}");
+    assert!(!t.contains("mod util"), "symbol slice must not be the whole file: {t}");
+
+    let o = query(&graph, &["source", "package:alpha"]);
+    assert_eq!(o.status.code(), Some(1), "node without source text -> exit 1");
+    let o = query(&graph, &["source", "bogus:x"]);
+    assert_eq!(o.status.code(), Some(2), "unknown node -> exit 2");
+
+    let o = query(&graph, &["deps", "package:alpha", "--type", "imports"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!(v.get("id").is_some(), "deps items carry id: {line}");
+    }
+    assert!(text.contains("\"id\":\"package:beta\""), "neighbor id present: {text}");
+
+    let o = query(&graph, &["trace", "file:crates/alpha/src/lib.rs", "file:crates/beta/src/lib.rs", "--type", "imports", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let paths = v["paths"].as_array().unwrap();
+    assert!(!paths.is_empty(), "import path alpha->beta expected: {v}");
+    for p in paths {
+        for k in p["edge_kinds"].as_array().unwrap() {
+            assert_eq!(k.as_str().unwrap(), "imports", "trace --type must filter edge kinds: {p}");
+        }
+    }
+}

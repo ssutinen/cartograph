@@ -40,12 +40,16 @@ carto query search <term> [--kind symbol|file|package] [--limit N]
 carto query impact <id> [--type ...] [--direction in|out|both]
 carto query cycles [--min N] [--file]
 carto query hotspots [--top N]                         # complexity x churn
-carto query trace <a> <b>
+carto query trace <a> <b> [--type imports,calls] [--max-paths N]
 carto query subgraph <id>                              # used-subgraph + dead weight
 carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
 carto query stats                                      # one-glance graph overview
 carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges
+carto query source <id> [--sources DIR]                # text of a file/doc; byte-span slice for symbol/test/module
 ```
+
+`deps` items are edges plus an `id` field naming the neighbor node reached. `query --sources`
+defaults to `<graph dir>/sources` (the text cache written by `carto index`).
 
 Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` and
 `[build-dependencies]` are stored separately (`dev_dependencies` / `build_dependencies`)
