@@ -2,6 +2,7 @@ use carto::model::*;
 use carto::{config, index, query, validate};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -110,10 +111,17 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(msg) => {
-            eprintln!("{}", json!({"error": msg}));
+            let _ = writeln!(io::stderr(), "{}", json!({"error": msg}));
             ExitCode::from(2)
         }
     }
+}
+
+fn print_line(line: &str) {
+    use std::io::Write;
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 fn load_graph(path: &PathBuf) -> Result<Graph, String> {
@@ -126,19 +134,14 @@ fn run(cli: Cli) -> Result<u8, String> {
     match cli.command {
         Command::Init { root, force } => {
             let p = config::init(&root, force)?;
-            println!(
-                "{}",
-                json!({"ok": true, "config": p.to_string_lossy()})
-            );
+            print_line(&json!({"ok": true, "config": p.to_string_lossy()}).to_string());
             Ok(0)
         }
         Command::Index { root, config, out } => {
             let outcome = index::run(&root, config.as_deref(), &out)?;
             let g = &outcome.graph;
             let count = |kind: &str| g.nodes.values().filter(|n| n.kind == kind).count();
-            println!(
-                "{}",
-                json!({
+            print_line(&json!({
                     "ok": true,
                     "graph": outcome.graph_path.to_string_lossy(),
                     "out": outcome.out_dir.to_string_lossy(),
@@ -154,8 +157,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     "tests": count(KIND_TEST),
                     "docs": count(KIND_DOC),
                     "seconds": (outcome.seconds * 1000.0).round() / 1000.0,
-                })
-            );
+                }).to_string());
             Ok(0)
         }
         Command::Query(args) => {
@@ -189,10 +191,10 @@ fn run(cli: Cli) -> Result<u8, String> {
             }
             if args.json {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+                print_line(&serde_json::to_string_pretty(&doc).unwrap());
             } else {
                 for item in &resp.items {
-                    println!("{}", serde_json::to_string(item).unwrap());
+                    print_line(&serde_json::to_string(item).unwrap());
                 }
             }
             Ok(0)
@@ -200,7 +202,7 @@ fn run(cli: Cli) -> Result<u8, String> {
         Command::Validate { graph } => {
             let g = load_graph(&graph)?;
             let (report, ok) = validate::run(&g);
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            print_line(&serde_json::to_string_pretty(&report).unwrap());
             Ok(if ok { 0 } else { 2 })
         }
         Command::Html { graph, out } => Err(format!(
@@ -209,10 +211,7 @@ fn run(cli: Cli) -> Result<u8, String> {
             out.display()
         )),
         Command::Version => {
-            println!(
-                "{}",
-                json!({"name": "carto", "version": carto::version()})
-            );
+            print_line(&json!({"name": "carto", "version": carto::version()}).to_string());
             Ok(0)
         }
     }
