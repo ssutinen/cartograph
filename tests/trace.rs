@@ -225,3 +225,96 @@ fn trace_adapt_cargo_test_emits_span_events() {
     assert_eq!(v["totals"]["events"], 4);
     assert_eq!(v["findings"], 0, "adapter output resolves cleanly against the graph: {v}");
 }
+
+#[test]
+fn trace_adapt_llvm_cov_and_evidence_uncertainty() {
+    let dir = fixture_dir("lcov");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let cov = dir.join("coverage.json");
+    fs::write(
+        &cov,
+        r#"{"data":[{"files":[],"functions":[
+            {"name":"alpha::run","count":3,"filenames":["crates/alpha/src/lib.rs"]},
+            {"name":"alpha::util::helper","count":3,"filenames":["crates/alpha/src/util.rs"]},
+            {"name":"alpha::ghost_fn","count":1,"filenames":["crates/alpha/src/lib.rs"]},
+            {"name":"alpha::never_called","count":0,"filenames":["crates/alpha/src/lib.rs"]}
+        ]}],"type":"llvm.coverage.json.export","version":"2.0.1"}"#,
+    )
+    .unwrap();
+    let out_dir = graph.join("traces");
+    let mut cmd = carto();
+    cmd.args([
+        "trace",
+        "adapt",
+        "llvm-cov",
+        "--graph",
+        graph.join("graph.db").to_str().unwrap(),
+        "--input",
+        cov.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--root",
+        dir.to_str().unwrap(),
+    ]);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "adapt llvm-cov: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = stdout_json(&o);
+    assert_eq!(v["functions_covered"], 3, "count=0 functions are not executed: {v}");
+    assert_eq!(v["resolved"], 2);
+    assert_eq!(v["unresolved"].as_array().unwrap().len(), 1);
+    assert!(v["unresolved"][0].as_str().unwrap().contains("ghost_fn"));
+
+    let g = graph.join("graph.db");
+    let t = out_dir.to_str().unwrap();
+    let o = trace_cmd(&["record", "--graph", g.to_str().unwrap(), "--traces", t, "--check"]);
+    assert_eq!(o.status.code(), Some(1), "ghost_fn is an unresolved-id finding: {o:?}");
+
+    let o = trace_cmd(&[
+        "merge",
+        "--graph",
+        g.to_str().unwrap(),
+        "--traces",
+        t,
+        "--out",
+        graph.join("observed.db").to_str().unwrap(),
+        "--root",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "merge: {}", String::from_utf8_lossy(&o.stderr));
+
+    let o = query(&graph, &["observed", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["executed"], true);
+    assert_eq!(v["hits"], 3, "llvm-cov count becomes hit count: {v}");
+
+    let o = query(&graph, &["drift", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let pno: Vec<&str> = v["possible_not_observed"]["items"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(!pno.contains(&"symbol:crates/alpha/src/lib.rs::run"), "run is now observed: {pno:?}");
+    assert!(pno.contains(&"symbol:crates/beta/src/lib.rs::go"), "go still unobserved: {pno:?}");
+    let onp: Vec<String> = v["observed_not_provable"]["items"].as_array().unwrap().iter().map(|x| x.to_string()).collect();
+    assert!(onp.iter().any(|x| x.contains("ghost_fn")), "ran-but-not-in-graph lands in observed_not_provable: {onp:?}");
+
+    let o = query(&graph, &["coverage", "symbol:crates/alpha/src/lib.rs::run", "--observed", "--json"]);
+    assert_eq!(o.status.code(), Some(1), "no per-test spans -> empty result, but doc still printed");
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["observed"], true);
+    assert_eq!(v["executed"], true);
+    assert_eq!(v["executed_hits"], 3);
+    assert_eq!(v["tests"].as_array().unwrap().len(), 0);
+    assert!(v["attribution"].as_str().unwrap().contains("session-level"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("zero-observed"), "machine-readable reason: {err}");
+
+    let obs_db = graph.join("observed.db");
+    let bak = graph.join("observed.db.bak");
+    fs::rename(&obs_db, &bak).unwrap();
+    let o = query(&graph, &["coverage", "symbol:crates/cap-alpha/src/lib.rs::abi", "--observed", "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("no-evidence"), "no observed.db -> no-evidence, not zero-observed: {err}");
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["observed"], false, "static fallback doc: {v}");
+    fs::rename(&bak, &obs_db).unwrap();
+}

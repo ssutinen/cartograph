@@ -16,7 +16,8 @@ pub const EV_READ: &str = "read";
 pub const EV_WRITE: &str = "write";
 pub const EV_INSTANTIATE: &str = "instantiate";
 pub const EV_ERROR: &str = "error";
-pub const EVENT_TYPES: [&str; 7] = [
+pub const EV_EXECUTE: &str = "execute";
+pub const EVENT_TYPES: [&str; 8] = [
     EV_SPAN_BEGIN,
     EV_SPAN_END,
     EV_CALL,
@@ -24,9 +25,11 @@ pub const EVENT_TYPES: [&str; 7] = [
     EV_WRITE,
     EV_INSTANTIATE,
     EV_ERROR,
+    EV_EXECUTE,
 ];
 
 pub const RUNTIME_RUST_TEST: &str = "rust-test";
+pub const RUNTIME_LLVM_COV: &str = "llvm-cov";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +57,8 @@ pub struct TraceEvent {
     pub identity: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub count: Option<i64>,
 }
 
 pub fn validate_event(ev: &TraceEvent) -> Result<(), String> {
@@ -77,12 +82,17 @@ pub fn validate_event(ev: &TraceEvent) -> Result<(), String> {
                 return Err("call requires from and to".to_string());
             }
         }
-        EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR => {
+        EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR | EV_EXECUTE => {
             if ev.node.is_none() {
                 return Err(format!("{} requires node", ev.event));
             }
         }
         _ => {}
+    }
+    if let Some(c) = ev.count {
+        if c < 0 {
+            return Err(format!("count must be >= 0, got {c}"));
+        }
     }
     if ev.event == EV_ERROR && ev.message.is_none() {
         return Err("error requires message".to_string());
@@ -385,6 +395,7 @@ fn create_observed_schema(conn: &Connection) -> Result<(), String> {
            node_id TEXT,
            identity TEXT,
            message TEXT,
+           count INTEGER,
            PRIMARY KEY(session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS idx_events_span ON events(session_id, span);
@@ -465,7 +476,7 @@ fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result
     };
     {
         let mut stmt = tx
-            .prepare("SELECT session_id, seq, t, span, event, confidence, reason, test_id, status, from_id, to_id, node_id FROM events ORDER BY session_id, seq")
+            .prepare("SELECT session_id, seq, t, span, event, confidence, reason, test_id, status, from_id, to_id, node_id, count FROM events ORDER BY session_id, seq")
             .map_err(|e| e.to_string())?;
         #[derive(Default)]
         struct EdgeAgg {
@@ -509,17 +520,19 @@ fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, Option<String>>(10)?,
                     r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         for r in rows {
-            let (session, _seq, t, span, event, confidence, reason, test_id, status, from, to, node) =
+            let (session, _seq, t, span, event, confidence, reason, test_id, status, from, to, node, count) =
                 r.map_err(|e| e.to_string())?;
             let rec = recorded.get(&session).copied().unwrap_or(0);
-            let bump_node = |nodes: &mut HashMap<String, NodeAgg>, id: &str, resolved: bool| {
+            let hits = count.unwrap_or(1).max(1);
+            let bump_node = |nodes: &mut HashMap<String, NodeAgg>, id: &str, resolved: bool, hits: i64| {
                 if resolved {
                     let a = nodes.entry(id.to_string()).or_default();
-                    a.hits += 1;
+                    a.hits += hits;
                     a.sessions.insert(session.clone());
                     a.first = if a.first == 0 { rec } else { a.first.min(rec) };
                     a.last = a.last.max(rec);
@@ -534,7 +547,7 @@ fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result
                     }
                     if let Some(tid) = &test_id {
                         let resolved = node_ids.contains(tid);
-                        bump_node(&mut nodes, tid, resolved);
+                        bump_node(&mut nodes, tid, resolved, 1);
                         if !resolved {
                             let e = unresolved
                                 .entry((tid.clone(), event.clone()))
@@ -553,8 +566,8 @@ fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result
                     if let (Some(f), Some(to)) = (&from, &to) {
                         let rf = node_ids.contains(f);
                         let rt = node_ids.contains(to);
-                        bump_node(&mut nodes, f, rf);
-                        bump_node(&mut nodes, to, rt);
+                        bump_node(&mut nodes, f, rf, 1);
+                        bump_node(&mut nodes, to, rt, 1);
                         for (r, resolved) in [(f, rf), (to, rt)] {
                             if !resolved {
                                 let e = unresolved
@@ -578,22 +591,22 @@ fn recompute_aggregates(conn: &Connection, node_ids: &HashSet<String>) -> Result
                         }
                     }
                 }
-                EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR => {
+                EV_READ | EV_WRITE | EV_INSTANTIATE | EV_ERROR | EV_EXECUTE => {
                     if let Some(n) = &node {
                         let resolved = node_ids.contains(n);
-                        bump_node(&mut nodes, n, resolved);
+                        bump_node(&mut nodes, n, resolved, hits);
                         if !resolved {
                             let e = unresolved
                                 .entry((n.clone(), event.clone()))
                                 .or_insert_with(|| (Some(confidence.clone()), 0, HashSet::new()));
-                            e.1 += 1;
+                            e.1 += hits;
                             e.2.insert(session.clone());
                         }
                     }
                     if event == EV_ERROR {
                         if let Some(tid) = &test_id {
                             let resolved = node_ids.contains(tid);
-                            bump_node(&mut nodes, tid, resolved);
+                            bump_node(&mut nodes, tid, resolved, 1);
                         }
                     }
                 }
@@ -767,7 +780,7 @@ pub fn merge(
         .map_err(|e| e.to_string())?;
         {
             let mut ins = tx
-                .prepare("INSERT INTO events(session_id, seq, t, span, runtime, event, confidence, reason, test_id, status, from_id, to_id, node_id, identity, message) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)")
+                .prepare("INSERT INTO events(session_id, seq, t, span, runtime, event, confidence, reason, test_id, status, from_id, to_id, node_id, identity, message, count) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)")
                 .map_err(|e| e.to_string())?;
             for (i, (_, ev)) in parsed.events.iter().enumerate() {
                 ins.execute(params![
@@ -785,7 +798,8 @@ pub fn merge(
                     ev.to,
                     ev.node,
                     ev.identity,
-                    ev.message
+                    ev.message,
+                    ev.count
                 ])
                 .map_err(|e| e.to_string())?;
             }
@@ -1006,6 +1020,7 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
             node: None,
             identity: None,
             message: None,
+            count: None,
         });
         events.push(TraceEvent {
             t: 0,
@@ -1022,6 +1037,7 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
             node: None,
             identity: None,
             message: None,
+            count: None,
         });
     }
     if events.is_empty() {
@@ -1055,5 +1071,171 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
         "resolved": resolved,
         "unresolved": unresolved_names,
         "note": "spans are certain; call edges are only emitted by instrumented boundaries, not by this adapter",
+    }))
+}
+
+fn normalize_cov_path(filename: &str, root: &Path, file_paths: &HashSet<String>) -> Option<String> {
+    let f = filename.replace('\\', "/");
+    let rel = if f.starts_with('/') {
+        let root_s = root.to_string_lossy().replace('\\', "/");
+        f.strip_prefix(root_s.trim_end_matches('/'))
+            .map(|s| s.trim_start_matches('/').to_string())
+            .unwrap_or(f.clone())
+    } else {
+        f.clone()
+    };
+    if file_paths.contains(&rel) {
+        return Some(rel);
+    }
+    file_paths
+        .iter()
+        .find(|p| f.ends_with(p.as_str()) || rel.ends_with(p.as_str()))
+        .cloned()
+}
+
+fn map_function_to_symbol(name: &str, file: &str, symbol_ids: &HashSet<String>) -> Option<String> {
+    let name_segs: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
+    if name_segs.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for drop_crate in [false, true] {
+        let segs: &[&str] = if drop_crate && name_segs.len() > 1 {
+            &name_segs[1..]
+        } else {
+            &name_segs[..]
+        };
+        for k in (1..=segs.len()).rev() {
+            let qual = segs[segs.len() - k..].join("::");
+            candidates.push(format!("symbol:{file}::{qual}"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|id| symbol_ids.contains(id))
+}
+
+pub fn adapt_llvm_cov(
+    graph: &Path,
+    input: &Path,
+    out_dir: &Path,
+    root: &Path,
+) -> Result<Value, String> {
+    if !graph.exists() {
+        return Err(format!(
+            "read {}: no such file (run `carto index` first)",
+            graph.display()
+        ));
+    }
+    let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
+    check_format_version(&conn)?;
+    let mut symbol_ids = HashSet::new();
+    let mut file_paths = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, kind, path FROM nodes")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let (id, kind, path) = r.map_err(|e| e.to_string())?;
+            if kind == "symbol" {
+                symbol_ids.insert(id);
+            } else if kind == "file" {
+                if let Some(p) = path {
+                    file_paths.insert(p);
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(input).map_err(|e| format!("read {}: {e}", input.display()))?;
+    let cov: Value = serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", input.display()))?;
+    let functions = cov
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|d| d.first())
+        .and_then(|d| d.get("functions"))
+        .and_then(|f| f.as_array())
+        .ok_or_else(|| format!("{}: not an llvm-cov JSON export (missing data[0].functions)", input.display()))?;
+    let mut events: Vec<TraceEvent> = Vec::new();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let span = "llvm-cov-run".to_string();
+    let mk = |t: i64, event: &str, node: Option<String>, count: Option<i64>| TraceEvent {
+        t,
+        span: span.clone(),
+        runtime: RUNTIME_LLVM_COV.to_string(),
+        event: event.to_string(),
+        confidence: CONF_CERTAIN.to_string(),
+        reason: None,
+        parent: None,
+        test_id: None,
+        status: None,
+        from: None,
+        to: None,
+        node,
+        identity: None,
+        message: None,
+        count,
+    };
+    events.push(mk(0, EV_SPAN_BEGIN, None, None));
+    let mut covered = 0usize;
+    for f in functions {
+        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let count = f.get("count").and_then(|c| c.as_i64()).unwrap_or(0);
+        if count <= 0 {
+            continue;
+        }
+        let filename = f
+            .get("filenames")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let Some(file) = normalize_cov_path(filename, root, &file_paths) else {
+            unresolved.push(format!("{name} (unknown file {filename})"));
+            continue;
+        };
+        covered += 1;
+        match map_function_to_symbol(name, &file, &symbol_ids) {
+            Some(id) => {
+                resolved.push(id.clone());
+                events.push(mk(0, EV_EXECUTE, Some(id), Some(count)));
+            }
+            None => {
+                let segs: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
+                let qual = segs.last().copied().unwrap_or(name);
+                let best_effort = format!("symbol:{file}::{qual}");
+                unresolved.push(format!("{name} -> {best_effort}"));
+                events.push(mk(0, EV_EXECUTE, Some(best_effort), Some(count)));
+            }
+        }
+    }
+    events.push(mk(0, EV_SPAN_END, None, None));
+    let end = events.last_mut().unwrap();
+    end.status = Some("pass".to_string());
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = format!("llvm-cov-{secs}-{}.trace", std::process::id());
+    let out_path = out_dir.join(&file_name);
+    let mut text_out = String::new();
+    for ev in &events {
+        text_out.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+        text_out.push('\n');
+    }
+    std::fs::write(&out_path, &text_out).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "runner": RUNTIME_LLVM_COV,
+        "out": out_path.to_string_lossy(),
+        "functions_covered": covered,
+        "resolved": resolved.len(),
+        "resolved_ids": resolved,
+        "unresolved": unresolved,
+        "note": "execute events are certain (LLVM instrumentation); unresolved functions are kept as best-effort ids and surfaced by `record --check` / `drift`",
     }))
 }

@@ -102,6 +102,8 @@ enum TraceCmd {
         input: Option<PathBuf>,
         #[arg(long, default_value = ".carto/traces")]
         out_dir: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
     },
 }
 
@@ -137,11 +139,11 @@ fn print_line(line: &str) {
     let _ = out.flush();
 }
 
-fn empty_result(context: &str) -> u8 {
+fn empty_result_reason(context: &str, reason: &str) -> u8 {
     let _ = writeln!(
         io::stderr(),
         "{}",
-        json!({"empty": true, "note": "no matching results", "query": context})
+        json!({"empty": true, "reason": reason, "note": "no matching results", "query": context})
     );
     1
 }
@@ -245,7 +247,30 @@ fn run(cli: Cli) -> Result<u8, String> {
                 _ => query::execute(&db, &args.verb)?,
             };
             if resp.items.is_empty() {
-                return Ok(empty_result(&format!("{:?}", args.verb)));
+                let evidence_verb = matches!(
+                    &args.verb,
+                    query::Verb::Coverage {
+                        observed: true,
+                        ..
+                    } | query::Verb::Observed { .. }
+                        | query::Verb::Drift { .. }
+                );
+                let reason = match &args.verb {
+                    query::Verb::Coverage { observed: true, .. } => {
+                        if query::open_observed_opt(&observed_db).is_some() {
+                            "zero-observed"
+                        } else {
+                            "no-evidence"
+                        }
+                    }
+                    _ => "no-matching-results",
+                };
+                if evidence_verb {
+                    if let Some(doc) = &resp.doc {
+                        print_line(&serde_json::to_string(doc).unwrap());
+                    }
+                }
+                return Ok(empty_result_reason(&format!("{:?}", args.verb), reason));
             }
             if args.json {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
@@ -311,14 +336,21 @@ fn run(cli: Cli) -> Result<u8, String> {
                 graph,
                 input,
                 out_dir,
-            } => {
-                if runner != "cargo-test" {
-                    return Err(format!("unknown runner adapter '{runner}' (v1 ships cargo-test only)"));
+                root,
+            } => match runner.as_str() {
+                "cargo-test" => {
+                    let report = carto::trace::adapt_cargo_test(&graph, input.as_deref(), &out_dir)?;
+                    print_line(&report.to_string());
+                    Ok(0)
                 }
-                let report = carto::trace::adapt_cargo_test(&graph, input.as_deref(), &out_dir)?;
-                print_line(&report.to_string());
-                Ok(0)
-            }
+                "llvm-cov" => {
+                    let input = input.ok_or_else(|| "llvm-cov adapter needs --input <coverage.json>".to_string())?;
+                    let report = carto::trace::adapt_llvm_cov(&graph, &input, &out_dir, &root)?;
+                    print_line(&report.to_string());
+                    Ok(0)
+                }
+                other => Err(format!("unknown runner adapter '{other}' (v1 ships cargo-test, llvm-cov)")),
+            },
         },
         Command::Version => {
             print_line(&json!({

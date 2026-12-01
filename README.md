@@ -92,6 +92,7 @@ The graph is the map of what *can* happen; traces are the journal of what *did*.
 
 ```
 carto trace adapt cargo-test [--input FILE]           # translate `cargo test` output into .carto/traces/*.trace (spans certain)
+carto trace adapt llvm-cov --input coverage.json       # translate `cargo llvm-cov --json` function coverage into execute events (certain)
 carto trace record [--check]                           # validate schema, resolve IDs against graph.db, report findings (--check exits 1 on findings; advisory only)
 carto trace merge [--session GLOB] [--out .carto/observed.db]   # fold sessions into observed.db (idempotent per session, always rebuildable)
 carto trace forget --before YYYY-MM-DD                 # prune old local trace files (hygiene, not policy)
@@ -99,7 +100,7 @@ carto query observed <id> [--observed-db PATH]         # hits, edges, spans, pro
 carto query drift [--all] [--observed-db PATH]         # possible_not_observed / observed_not_provable / stale_evidence, always with session scope + sha
 ```
 
-Event schema: one JSON object per line (`t`, `span`, `runtime`, `event`, `confidence`, optional `reason`/`test_id`/`status`/`from`/`to`/`node`/`identity`/`message`); events `span_begin`, `span_end`, `call`, `read`, `write`, `instantiate`, `error`. `from`/`to`/`node` are Cartograph node IDs — unresolvable IDs are kept and surfaced by `record --check`, never dropped. `confidence: "inferred"` requires a `reason`. Events never carry user data; free-text fields are checked against the `[trace]` redaction allowlist in `.carto.toml` (default strict). Evidence is always labeled with its session scope and commit sha: "never executed" means "never executed in these N sessions."
+Event schema: one JSON object per line (`t`, `span`, `runtime`, `event`, `confidence`, optional `reason`/`test_id`/`status`/`from`/`to`/`node`/`identity`/`message`/`count`); events `span_begin`, `span_end`, `call`, `read`, `write`, `instantiate`, `error`, `execute` (function-level execution evidence, `node` + optional `count`). llvm-cov functions that ran but are not in the graph are kept as best-effort IDs and surface in `drift`'s `observed_not_provable`. Empty evidence results are machine-readable: `{"empty": true, "reason": "no-evidence"}` (no observed.db; static fallback) vs `"zero-observed"` (evidence exists, zero covering tests in these sessions). `from`/`to`/`node` are Cartograph node IDs — unresolvable IDs are kept and surfaced by `record --check`, never dropped. `confidence: "inferred"` requires a `reason`. Events never carry user data; free-text fields are checked against the `[trace]` redaction allowlist in `.carto.toml` (default strict). Evidence is always labeled with its session scope and commit sha: "never executed" means "never executed in these N sessions."
 
 ## Configuration (`.carto.toml`)
 

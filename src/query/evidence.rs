@@ -359,6 +359,14 @@ pub fn coverage_observed(
             }
         }
     }
+    let stats: Option<(i64, i64, i64)> = obs
+        .query_row(
+            "SELECT hits, executed, sessions FROM node_stats WHERE node_id=?1",
+            rusqlite::params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     let mut cache: HashMap<String, Value> = HashMap::new();
     let items: Vec<Value> = test_ids
         .iter()
@@ -368,6 +376,14 @@ pub fn coverage_observed(
     let doc = json!({
         "id": id,
         "observed": true,
+        "executed": stats.as_ref().map(|s| s.1 == 1).unwrap_or(false),
+        "executed_hits": stats.as_ref().map(|s| s.0).unwrap_or(0),
+        "executed_sessions": stats.as_ref().map(|s| s.2).unwrap_or(0),
+        "attribution": if list.is_empty() && stats.map(|s| s.1 == 1).unwrap_or(false) {
+            "session-level (execute events carry no per-test attribution)"
+        } else {
+            "span-level (per-test)"
+        },
         "count": list.len(),
         "tests": list,
         "provenance": prov,
