@@ -261,6 +261,47 @@ pub fn drift(graph: &Connection, graph_path: &Path, obs: &Connection, all: bool)
             }
         }
     }
+    let observed_edges: HashSet<(String, String)> = {
+        let mut stmt = obs
+            .prepare("SELECT from_id, to_id FROM edge_stats")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let mut possible_not_observed_edges: Vec<Value> = Vec::new();
+    let edge_level_note = if observed_edges.is_empty() {
+        "no call-level evidence in these sessions; edge-level drift not computable (ingest execute/call events, e.g. via `trace adapt llvm-cov`)"
+    } else {
+        "graph calls edges never observed in the ingested sessions; a certain edge here is a strong signal the static claim is wrong, an inferred edge is weak"
+    };
+    {
+        let mut stmt = graph
+            .prepare("SELECT from_id, to_id, confidence, reason FROM edges WHERE type='calls' ORDER BY from_id, to_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (from, to, confidence, reason) = row.map_err(|e| e.to_string())?;
+            if !observed_edges.contains(&(from.clone(), to.clone())) {
+                possible_not_observed_edges.push(json!({
+                    "from": from,
+                    "to": to,
+                    "confidence": confidence,
+                    "reason": reason,
+                }));
+            }
+        }
+    }
     let mut stale_evidence: Vec<Value> = Vec::new();
     {
         let mut stmt = obs
@@ -306,6 +347,11 @@ pub fn drift(graph: &Connection, graph_path: &Path, obs: &Connection, all: bool)
             "label": if all { "all symbol/test nodes never executed in the ingested sessions" } else { "test-reachable symbols never executed in the ingested sessions (use --all for every symbol)" },
             "count": possible_not_observed.len(),
             "items": possible_not_observed,
+        },
+        "possible_not_observed_edges": {
+            "label": edge_level_note,
+            "count": possible_not_observed_edges.len(),
+            "items": possible_not_observed_edges,
         },
         "observed_not_provable": {
             "label": "runtime events the static graph could not derive; each is a place where reality outran the graph",
