@@ -100,7 +100,9 @@ fn load_db(path: &PathBuf) -> Result<rusqlite::Connection, String> {
     if !path.exists() {
         return Err(format!("read {}: no such file (run `carto index` first)", path.display()));
     }
-    rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))
+    let conn = rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    carto::model::check_format_version(&conn)?;
+    Ok(conn)
 }
 
 fn run(cli: Cli) -> Result<u8, String> {

@@ -307,7 +307,7 @@ fn gap9_version_names_the_build_commit() {
     assert_eq!(o.status.code(), Some(0));
     let v = stdout_json(&o);
     assert_eq!(v["name"], "carto");
-    assert_eq!(v["version"], "0.1.0");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     let head = Command::new("git")
         .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
         .output()

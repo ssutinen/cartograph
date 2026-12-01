@@ -1,7 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+
+pub fn check_format_version(conn: &rusqlite::Connection) -> Result<u32, String> {
+    let raw: String = conn
+        .query_row("SELECT value FROM meta WHERE key='formatVersion'", [], |r| r.get(0))
+        .map_err(|e| format!("read formatVersion: {e}"))?;
+    let v: u32 = raw.parse().map_err(|e| format!("formatVersion: {e}"))?;
+    if v > FORMAT_VERSION {
+        return Err(format!(
+            "graph formatVersion {v} is newer than this carto supports ({FORMAT_VERSION}); upgrade carto to read it"
+        ));
+    }
+    Ok(v)
+}
 pub const GENERATOR_NAME: &str = "carto";
 
 pub const KIND_REPO: &str = "repo";
@@ -356,7 +369,7 @@ impl Graph {
             conn.query_row("SELECT value FROM meta WHERE key=?1", rusqlite::params![key], |r| r.get(0))
                 .map_err(|e| format!("meta {key}: {e}"))
         };
-        let format_version: u32 = get_meta("formatVersion")?.parse().map_err(|e| format!("formatVersion: {e}"))?;
+        let format_version = check_format_version(&conn)?;
         let generator: Generator = serde_json::from_str(&get_meta("generator")?).map_err(|e| e.to_string())?;
         let repo: RepoInfo = serde_json::from_str(&get_meta("repo")?).map_err(|e| e.to_string())?;
         let cycles: CycleReport = serde_json::from_str(&get_meta("cycles")?).map_err(|e| e.to_string())?;
@@ -580,4 +593,35 @@ pub fn sorted_set(v: &mut Vec<String>) {
 
 pub fn bset(v: Vec<String>) -> BTreeSet<String> {
     v.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_version_guard_rejects_newer_graphs() {
+        let dir = std::env::temp_dir().join(format!("carto-fmtver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.db");
+        let g = Graph::new(
+            RepoInfo {
+                id: "repo:t".to_string(),
+                name: "t".to_string(),
+                root: ".".to_string(),
+                head: None,
+                dirty: false,
+            },
+            "test",
+        );
+        assert_eq!(g.format_version, FORMAT_VERSION);
+        g.to_db(&path).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(check_format_version(&conn).unwrap(), FORMAT_VERSION);
+        conn.execute("UPDATE meta SET value='99' WHERE key='formatVersion'", []).unwrap();
+        let err = check_format_version(&conn).unwrap_err();
+        assert!(err.contains("newer than this carto supports"), "guard message: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
