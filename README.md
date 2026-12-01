@@ -93,7 +93,7 @@ v0.1 numbers on the pilot (316 Rust files, 48 crates, release build, laptop-clas
 cargo test          # fixture-repo integration tests: determinism, golden snapshot, all verbs, validate, exit codes
 ```
 
-CI also self-hosts: it indexes the cartograph checkout itself and runs `carto validate` on the result.
+Self-host check: `cargo run --release -- index --root . --out .carto && cargo run --release -- validate --graph .carto/graph.json` indexes this repo and validates its own graph.
 
 ## Roadmap
 
