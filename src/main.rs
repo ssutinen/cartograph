@@ -349,7 +349,13 @@ fn run(cli: Cli) -> Result<u8, String> {
                     print_line(&report.to_string());
                     Ok(0)
                 }
-                other => Err(format!("unknown runner adapter '{other}' (v1 ships cargo-test, llvm-cov)")),
+                "go-test" => {
+                    let input = input.ok_or_else(|| "go-test adapter needs --input <go-test-json.txt>".to_string())?;
+                    let report = carto::trace::adapt_go_test(&graph, &input, &out_dir, &root)?;
+                    print_line(&report.to_string());
+                    Ok(0)
+                }
+                other => Err(format!("unknown runner adapter '{other}' (v1 ships cargo-test, llvm-cov, go-test)")),
             },
         },
         Command::Version => {

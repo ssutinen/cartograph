@@ -1239,3 +1239,201 @@ pub fn adapt_llvm_cov(
         "note": "execute events are certain (LLVM instrumentation); unresolved functions are kept as best-effort ids and surfaced by `record --check` / `drift`",
     }))
 }
+
+pub const RUNTIME_GO_TEST: &str = "go-test";
+
+fn go_module_map(root: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let root_s = root.to_string_lossy().replace('\\', "/");
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                walk(&p, root, out);
+            } else if name == "go.mod" {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    for line in text.lines() {
+                        if let Some(m) = line.trim().strip_prefix("module ") {
+                            let m = m.trim().trim_matches('"').to_string();
+                            let d = p.parent().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                            let d = d.strip_prefix(root_s.trim_end_matches('/')).map(|s| s.trim_start_matches('/').to_string()).unwrap_or(d);
+                            out.push((m, d));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+fn go_package_to_dir(pkg: &str, modules: &[(String, String)]) -> Option<String> {
+    for (m, d) in modules {
+        if pkg == m.as_str() {
+            return Some(if d.is_empty() { ".".to_string() } else { d.clone() });
+        }
+        if let Some(rest) = pkg.strip_prefix(&format!("{m}/")) {
+            return Some(if d.is_empty() { rest.to_string() } else { format!("{d}/{rest}") });
+        }
+    }
+    None
+}
+
+fn map_go_test_to_id(pkg: &str, test: &str, test_ids: &[String], modules: &[(String, String)]) -> Option<String> {
+    let base = test.split('/').next().unwrap_or(test);
+    let dir = go_package_to_dir(pkg, modules);
+    let mut matches: Vec<&String> = test_ids
+        .iter()
+        .filter(|id| {
+            let rest = id.strip_prefix("test:").unwrap_or(id);
+            let (file, qual) = match rest.split_once("::") {
+                Some((f, q)) => (f, q),
+                None => return false,
+            };
+            let dir_ok = match &dir {
+                Some(d) => d == "." || file == *d || file.starts_with(&format!("{d}/")),
+                None => true,
+            };
+            dir_ok && (qual == base || qual.split('/').next() == Some(base))
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Some(matches.remove(0).clone());
+    }
+    if matches.is_empty() && dir.is_some() {
+        let mut global: Vec<&String> = test_ids
+            .iter()
+            .filter(|id| id.strip_prefix("test:").and_then(|r| r.split_once("::")).map(|(_, q)| q == base || q.split('/').next() == Some(base)).unwrap_or(false))
+            .collect();
+        if global.len() == 1 {
+            return Some(global.remove(0).clone());
+        }
+    }
+    None
+}
+
+pub fn adapt_go_test(graph: &Path, input: &Path, out_dir: &Path, root: &Path) -> Result<Value, String> {
+    if !graph.exists() {
+        return Err(format!(
+            "read {}: no such file (run `carto index` first)",
+            graph.display()
+        ));
+    }
+    let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
+    check_format_version(&conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM nodes WHERE kind='test'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let test_ids: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+    let modules = go_module_map(root);
+    let text = std::fs::read_to_string(input).map_err(|e| format!("read {}: {e}", input.display()))?;
+    struct SpanRec {
+        pkg: String,
+        test: String,
+        end_ms: Option<i64>,
+        status: Option<String>,
+    }
+    let mut spans: Vec<SpanRec> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let action = v.get("Action").and_then(|a| a.as_str()).unwrap_or("");
+        let pkg = v.get("Package").and_then(|p| p.as_str()).unwrap_or("").to_string();
+        let test = v.get("Test").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        if test.is_empty() {
+            continue;
+        }
+        match action {
+            "run" | "pause" | "cont" => {
+                if action == "run" && !spans.iter().any(|s| s.pkg == pkg && s.test == test) {
+                    spans.push(SpanRec { pkg, test, end_ms: None, status: None });
+                }
+            }
+            "pass" | "fail" | "skip" => {
+                let elapsed_ms = v.get("Elapsed").and_then(|e| e.as_f64()).map(|e| (e * 1000.0).round() as i64);
+                if let Some(s) = spans.iter_mut().find(|s| s.pkg == pkg && s.test == test) {
+                    s.end_ms = elapsed_ms;
+                    s.status = Some(match action { "pass" => "pass", "fail" => "fail", _ => "skip" }.to_string());
+                } else {
+                    spans.push(SpanRec { pkg, test, end_ms: elapsed_ms, status: Some(match action { "pass" => "pass", "fail" => "fail", _ => "skip" }.to_string()) });
+                }
+            }
+            _ => {}
+        }
+    }
+    if spans.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "runner": RUNTIME_GO_TEST,
+            "tests": 0,
+            "out": Value::Null,
+            "unresolved": [],
+            "note": "no test events (Action run/pass/fail/skip with Test) found in `go test -json` output; nothing written",
+        }));
+    }
+    let mut events: Vec<TraceEvent> = Vec::new();
+    let mut resolved = 0usize;
+    let mut unresolved: Vec<String> = Vec::new();
+    for s in &spans {
+        let test_id = map_go_test_to_id(&s.pkg, &s.test, &test_ids, &modules);
+        if test_id.is_none() {
+            unresolved.push(format!("{}::{} ({})", s.pkg, s.test, go_package_to_dir(&s.pkg, &modules).unwrap_or_else(|| "?".to_string())));
+        } else {
+            resolved += 1;
+        }
+        let span = format!("{}::{}", s.pkg, s.test);
+        let mk = |t: i64, event: &str, status: Option<&str>| TraceEvent {
+            t,
+            span: span.clone(),
+            runtime: RUNTIME_GO_TEST.to_string(),
+            event: event.to_string(),
+            confidence: CONF_CERTAIN.to_string(),
+            reason: None,
+            parent: None,
+            test_id: test_id.clone(),
+            status: status.map(|s| s.to_string()),
+            from: None,
+            to: None,
+            node: None,
+            identity: None,
+            message: None,
+            count: None,
+        };
+        events.push(mk(0, EV_SPAN_BEGIN, None));
+        events.push(mk(s.end_ms.unwrap_or(0), EV_SPAN_END, s.status.as_deref()));
+    }
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = format!("go-test-{secs}-{}.trace", std::process::id());
+    let out_path = out_dir.join(&file_name);
+    let mut text_out = String::new();
+    for ev in &events {
+        text_out.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+        text_out.push('\n');
+    }
+    std::fs::write(&out_path, &text_out).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "runner": RUNTIME_GO_TEST,
+        "out": out_path.to_string_lossy(),
+        "tests": spans.len(),
+        "resolved": resolved,
+        "unresolved": unresolved,
+        "note": "spans are certain; host-boundary (wazero) call edges need runtime hooks and are not emitted by this adapter",
+    }))
+}
