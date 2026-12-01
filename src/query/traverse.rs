@@ -34,12 +34,16 @@ pub(crate) fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth
     }
     let mut node_list: Vec<String> = nodes.into_iter().collect();
     node_list.sort();
+    let unresolved = unresolved_sites(db, &node_list)?;
+    let unresolved_files = unresolved_files(db, &node_list)?;
     let mut doc = json!({
         "id": id,
         "direction": dir,
         "depth": depth,
         "edges": edges,
         "nodes": node_list,
+        "unresolved_sites": unresolved,
+        "unresolved_files": unresolved_files,
     });
     if external {
         let mut ext: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -101,7 +105,8 @@ pub(crate) fn impact(db: &Connection, id: &str, types: &[String], direction: &st
     }
     let mut set: Vec<String> = visited.into_iter().collect();
     set.sort();
-    let doc = json!({"id": id, "direction": direction, "set": set, "rings": rings});
+    let unresolved = unresolved_sites(db, &set)?;
+    let doc = json!({"id": id, "direction": direction, "set": set, "rings": rings, "unresolved_sites": unresolved});
     Ok(Resp {
         items,
         doc: Some(doc),
@@ -228,12 +233,13 @@ pub(crate) fn subgraph(db: &Connection, id: &str, types: &[String]) -> Result<Re
     };
     let mut used: Vec<String> = reachable.iter().cloned().collect();
     used.sort();
+    let unresolved = unresolved_sites(db, &used)?;
     let mut cache: HashMap<String, Value> = HashMap::new();
     let mut items = Vec::new();
     for u in &used {
         items.push(card(db, &mut cache, u)?);
     }
-    let doc = json!({"id": id, "used": used, "dead_weight": dead_weight});
+    let doc = json!({"id": id, "used": used, "dead_weight": dead_weight, "unresolved_sites": unresolved});
     Ok(Resp {
         items,
         doc: Some(doc),

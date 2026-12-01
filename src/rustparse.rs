@@ -21,6 +21,7 @@ pub struct ParsedFile {
     pub symbols: Vec<Symbol>,
     pub modules: Vec<ModuleDecl>,
     pub uses: Vec<UsePath>,
+    pub pub_uses: Vec<UsePath>,
     pub calls: Vec<CallSite>,
     pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     pub field_refs: std::collections::HashMap<String, Vec<String>>,
@@ -55,6 +56,7 @@ pub struct ModuleDecl {
 pub struct UsePath {
     pub segments: Vec<String>,
     pub wildcard: bool,
+    pub alias: Option<String>,
     pub raw: String,
 }
 
@@ -63,6 +65,7 @@ pub struct CallSite {
     pub caller: String,
     pub callee: String,
     pub method: bool,
+    pub path: Vec<String>,
     pub receiver: String,
     pub self_var: String,
     pub self_ty: String,
@@ -78,6 +81,7 @@ struct State<'a> {
     symbols: Vec<Symbol>,
     modules: Vec<ModuleDecl>,
     uses: Vec<UsePath>,
+    pub_uses: Vec<UsePath>,
     calls: Vec<CallSite>,
 }
 
@@ -97,6 +101,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         symbols: Vec::new(),
         modules: Vec::new(),
         uses: Vec::new(),
+        pub_uses: Vec::new(),
         calls: Vec::new(),
     };
     visit(root, &mut st);
@@ -109,6 +114,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         symbols: st.symbols,
         modules: st.modules,
         uses: st.uses,
+        pub_uses: st.pub_uses,
         calls: st.calls,
         structs: std::collections::HashMap::new(),
         field_refs: std::collections::HashMap::new(),
@@ -185,6 +191,7 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
                 out.push(UsePath {
                     segments: all.clone(),
                     wildcard: false,
+                    alias: None,
                     raw: all.join("::"),
                 });
             }
@@ -217,13 +224,24 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
                 out.push(UsePath {
                     segments: all.clone(),
                     wildcard: true,
+                    alias: None,
                     raw: all.join("::"),
                 });
             }
         }
         "use_as_clause" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                parse_use(name, base, out, src);
+            let mut all = base;
+            if let Some(p) = node.child_by_field_name("path") {
+                all.extend(collect_path(p, src));
+            }
+            let alias = node.child_by_field_name("alias").map(|a| text(a, src));
+            if !all.is_empty() {
+                out.push(UsePath {
+                    segments: all.clone(),
+                    wildcard: false,
+                    alias,
+                    raw: all.join("::"),
+                });
             }
         }
         _ => {
@@ -281,6 +299,7 @@ fn visit(node: Node, st: &mut State) {
                             symbols: Vec::new(),
                             modules: Vec::new(),
                             uses: Vec::new(),
+                            pub_uses: Vec::new(),
                             calls: Vec::new(),
                         };
                         visit(tree.root_node(), &mut sub);
@@ -295,6 +314,7 @@ fn visit(node: Node, st: &mut State) {
                             st.modules.push(m);
                         }
                         st.uses.extend(sub.uses);
+                        st.pub_uses.extend(sub.pub_uses);
                         st.calls.extend(sub.calls);
                     }
                 }
@@ -311,6 +331,13 @@ fn visit(node: Node, st: &mut State) {
             st.pending_attrs.clear();
             if let Some(arg) = node.child_by_field_name("argument") {
                 parse_use(arg, Vec::new(), &mut st.uses, st.src);
+                let mut c = node.walk();
+                let is_pub = node
+                    .children(&mut c)
+                    .any(|ch| ch.kind() == "visibility_modifier" && text(ch, st.src).starts_with("pub"));
+                if is_pub {
+                    parse_use(arg, Vec::new(), &mut st.pub_uses, st.src);
+                }
             }
             return;
         }
@@ -439,20 +466,29 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "call_expression" => {
-            if let Some(f) = node.child_by_field_name("function") {
-                let (callee, method) = match f.kind() {
-                    "identifier" => (text(f, st.src), false),
+            if let Some(f0) = node.child_by_field_name("function") {
+                let f = if f0.kind() == "generic_function" {
+                    f0.child_by_field_name("function").unwrap_or(f0)
+                } else {
+                    f0
+                };
+                let (callee, method, path) = match f.kind() {
+                    "identifier" => {
+                        let c = text(f, st.src);
+                        (c.clone(), false, vec![c])
+                    }
                     "field_expression" => (
                         f.child_by_field_name("field")
                             .map(|x| text(x, st.src))
                             .unwrap_or_default(),
                         true,
+                        Vec::new(),
                     ),
                     "scoped_identifier" => {
                         let segs = collect_path(f, st.src);
-                        (segs.last().cloned().unwrap_or_default(), false)
+                        (segs.last().cloned().unwrap_or_default(), false, segs)
                     }
-                    _ => (leading_ident(&text(f, st.src)), false),
+                    _ => (leading_ident(&text(f, st.src)), false, Vec::new()),
                 };
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
@@ -460,6 +496,7 @@ fn visit(node: Node, st: &mut State) {
                             caller: caller.clone(),
                             callee,
                             method,
+                            path,
                             receiver: String::new(),
                             self_var: String::new(),
                             self_ty: String::new(),

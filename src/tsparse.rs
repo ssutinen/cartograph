@@ -67,6 +67,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         symbols: st.symbols,
         modules: Vec::new(),
         uses: st.uses,
+        pub_uses: Vec::new(),
         calls: st.calls,
         structs: std::collections::HashMap::new(),
         field_refs: std::collections::HashMap::new(),
@@ -101,6 +102,7 @@ fn import_source(node: Node, st: &mut State) {
             st.uses.push(UsePath {
                 segments: raw.split('/').map(|s| s.to_string()).collect(),
                 wildcard: false,
+                alias: None,
                 raw,
             });
         }
@@ -211,15 +213,19 @@ fn visit(node: Node, st: &mut State) {
         }
         "call_expression" => {
             if let Some(f) = node.child_by_field_name("function") {
-                let (callee, method) = match f.kind() {
-                    "identifier" => (text(f, st.src), false),
+                let (callee, method, path) = match f.kind() {
+                    "identifier" => {
+                        let c = text(f, st.src);
+                        (c.clone(), false, vec![c])
+                    }
                     "member_expression" => (
                         f.child_by_field_name("property")
                             .map(|x| text(x, st.src))
                             .unwrap_or_default(),
                         true,
+                        Vec::new(),
                     ),
-                    _ => (text(f, st.src), false),
+                    _ => (text(f, st.src), false, Vec::new()),
                 };
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
@@ -227,6 +233,7 @@ fn visit(node: Node, st: &mut State) {
                             caller: caller.clone(),
                             callee,
                             method,
+                            path,
                             receiver: String::new(),
                             self_var: String::new(),
                             self_ty: String::new(),

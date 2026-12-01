@@ -19,6 +19,8 @@ pub const KIND_RECIPE: &str = "recipe";
 
 pub const EDGE_CONTAINS: &str = "contains";
 pub const EDGE_IMPORTS: &str = "imports";
+pub const EDGE_DEV_IMPORTS: &str = "dev_imports";
+pub const EDGE_BUILD_IMPORTS: &str = "build_imports";
 pub const EDGE_CALLS: &str = "calls";
 pub const EDGE_TESTS: &str = "tests";
 pub const EDGE_REFERENCES: &str = "references";

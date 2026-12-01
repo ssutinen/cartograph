@@ -62,6 +62,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         symbols: st.symbols,
         modules: Vec::new(),
         uses: st.uses,
+        pub_uses: Vec::new(),
         calls: st.calls,
         structs: st.structs,
         field_refs: st.field_refs,
@@ -232,6 +233,7 @@ fn visit(node: Node, st: &mut State) {
                                 st.uses.push(UsePath {
                                     segments: raw.split('/').map(|s| s.to_string()).collect(),
                                     wildcard: false,
+                                    alias: None,
                                     raw,
                                 });
                             }
@@ -247,6 +249,7 @@ fn visit(node: Node, st: &mut State) {
                                         st.uses.push(UsePath {
                                             segments: raw.split('/').map(|s| s.to_string()).collect(),
                                             wildcard: false,
+                                            alias: None,
                                             raw,
                                         });
                                     }
@@ -440,8 +443,11 @@ fn visit(node: Node, st: &mut State) {
         }
         "call_expression" => {
             if let Some(f) = node.child_by_field_name("function") {
-                let (callee, method, receiver) = match f.kind() {
-                    "identifier" => (text(f, st.src), false, String::new()),
+                let (callee, method, receiver, path) = match f.kind() {
+                    "identifier" => {
+                        let c = text(f, st.src);
+                        (c.clone(), false, String::new(), vec![c])
+                    }
                     "selector_expression" => (
                         f.child_by_field_name("field")
                             .map(|x| text(x, st.src))
@@ -450,8 +456,9 @@ fn visit(node: Node, st: &mut State) {
                         f.child_by_field_name("operand")
                             .map(|x| text(x, st.src))
                             .unwrap_or_default(),
+                        Vec::new(),
                     ),
-                    _ => (text(f, st.src), false, String::new()),
+                    _ => (text(f, st.src), false, String::new(), Vec::new()),
                 };
                 if let Some(caller) = st.caller.last() {
                     if !callee.is_empty() {
@@ -476,6 +483,7 @@ fn visit(node: Node, st: &mut State) {
                             caller: caller.clone(),
                             callee,
                             method,
+                            path,
                             receiver,
                             self_var,
                             self_ty,

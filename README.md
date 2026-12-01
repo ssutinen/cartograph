@@ -85,10 +85,11 @@ Single versioned SQLite database (`meta.formatVersion = 1`): `nodes(id, kind, la
 Repo-specific node kinds stay out of the core:
 
 ```toml
+languages = ["rust", "go", "typescript"]   # top-level keys; empty = all supported
+ignore = ["target", "web/pkg"]
+
 [repo]
 name = "wasm-transit"
-languages = ["rust"]            # v0.1 indexes rust; go/typescript in v0.2
-ignore = ["target", "web/pkg"]
 
 [[contracts]]
 name = "cap-abi"
