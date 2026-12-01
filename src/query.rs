@@ -10,7 +10,7 @@ pub enum Verb {
     Cycles { min: usize, file: bool },
     Hotspots { top: usize },
     Trace { a: String, b: String, max_paths: usize, types: Vec<String> },
-    Subgraph { id: String },
+    Subgraph { id: String, types: Vec<String> },
     List { kind: Option<String>, package: Option<String>, limit: usize },
     Stats,
 }
@@ -38,7 +38,7 @@ pub fn execute(graph: &Graph, verb: &Verb) -> Result<Resp, String> {
         Verb::Cycles { min, file } => cycles(graph, *min, *file),
         Verb::Hotspots { top } => hotspots(graph, *top),
         Verb::Trace { a, b, max_paths, types } => trace(graph, a, b, *max_paths, types),
-        Verb::Subgraph { id } => subgraph(graph, id),
+        Verb::Subgraph { id, types } => subgraph(graph, id, types),
         Verb::List { kind, package, limit } => list(graph, kind.as_deref(), package.as_deref(), *limit),
         Verb::Stats => stats(graph),
     }
@@ -171,6 +171,29 @@ pub fn diff(a: &Graph, b: &Graph) -> Result<Resp, String> {
     Ok(Resp::one(doc))
 }
 
+fn card(graph: &Graph, id: &str) -> Value {
+    match graph.nodes.get(id) {
+        Some(n) => json!({
+            "id": id,
+            "kind": n.kind,
+            "label": n.label,
+            "path": n.path,
+            "signature": n.signature,
+            "loc": n.loc,
+            "package": n.package,
+        }),
+        None => json!({"id": id}),
+    }
+}
+
+fn tier(kind: &str) -> u8 {
+    match kind {
+        "contains" => 2,
+        "references" => 1,
+        _ => 0,
+    }
+}
+
 fn require(graph: &Graph, id: &str) -> Result<(), String> {
     if graph.nodes.contains_key(id) {
         Ok(())
@@ -191,18 +214,19 @@ fn deps(graph: &Graph, id: &str, dir: &str, types: &[String], depth: usize) -> R
     require(graph, id)?;
     let mut seen_edges: BTreeMap<(String, String, String), (&Edge, String)> = BTreeMap::new();
     let mut nodes: HashSet<String> = HashSet::from([id.to_string()]);
-    let mut frontier = vec![id.to_string()];
+    let mut frontier: Vec<(String, u8)> = vec![(id.to_string(), 0)];
     for _ in 0..depth.max(1) {
-        let mut next = Vec::new();
-        for cur in &frontier {
+        let mut next: Vec<(String, u8)> = Vec::new();
+        for (cur, _) in &frontier {
             for e in graph.edges_of(cur, dir, &types.to_vec()) {
                 let other = if e.from == *cur { e.to.clone() } else { e.from.clone() };
                 seen_edges.insert((e.from.clone(), e.kind.clone(), e.to.clone()), (e, other.clone()));
                 if nodes.insert(other.clone()) {
-                    next.push(other);
+                    next.push((other, tier(&e.kind)));
                 }
             }
         }
+        next.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         frontier = next;
     }
     let edges: Vec<Value> = seen_edges
@@ -210,6 +234,7 @@ fn deps(graph: &Graph, id: &str, dir: &str, types: &[String], depth: usize) -> R
         .map(|(e, other)| {
             let mut v = serde_json::to_value(*e).expect("edge serializes");
             v["id"] = json!(other);
+            v["node"] = card(graph, other);
             v
         })
         .collect();
@@ -342,8 +367,9 @@ fn impact(graph: &Graph, id: &str, types: &[String], direction: &str) -> Result<
     let mut items = Vec::new();
     for (hop, ring) in rings.iter().enumerate() {
         for n in ring {
-            let kind = graph.nodes.get(n).map(|x| x.kind.clone()).unwrap_or_default();
-            items.push(json!({"id": n, "kind": kind, "hop": hop}));
+            let mut v = card(graph, n);
+            v["hop"] = json!(hop);
+            items.push(v);
         }
     }
     let mut set: Vec<String> = visited.into_iter().collect();
@@ -418,6 +444,9 @@ fn trace(graph: &Graph, a: &str, b: &str, max_paths: usize, types: &[String]) ->
             .or_default()
             .push((e.from.clone(), e.kind.clone()));
     }
+    for v in adj.values_mut() {
+        v.sort_by(|x, y| tier(&x.1).cmp(&tier(&y.1)).then_with(|| x.0.cmp(&y.0)));
+    }
     let mut dist: HashMap<String, usize> = HashMap::from([(a.to_string(), 0)]);
     let mut preds: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut queue = VecDeque::from([a.to_string()]);
@@ -485,6 +514,73 @@ fn trace(graph: &Graph, a: &str, b: &str, max_paths: usize, types: &[String]) ->
     })
 }
 
+pub fn grep(
+    sources: &std::path::Path,
+    pattern: &str,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Result<Resp, String> {
+    if pattern.is_empty() {
+        return Err("empty grep pattern".to_string());
+    }
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    walk(sources, &mut files);
+    files.sort();
+    let mut hits: Vec<Value> = Vec::new();
+    'outer: for f in files {
+        let rel = f
+            .strip_prefix(sources)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if let Some(pre) = path_prefix {
+            if !rel.starts_with(pre) {
+                continue;
+            }
+        }
+        let text = match std::fs::read_to_string(&f) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            let mut from = 0usize;
+            while let Some(pos) = line[from..].find(pattern) {
+                let col = from + pos + 1;
+                let mut snippet = line.to_string();
+                if snippet.len() > 240 {
+                    snippet.truncate(240);
+                }
+                hits.push(json!({"path": rel, "line": lineno + 1, "col": col, "text": snippet}));
+                from = from + pos + pattern.len();
+                if hits.len() >= limit {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let doc = json!({
+        "pattern": pattern,
+        "path": path_prefix,
+        "returned": hits.len(),
+        "results": hits,
+    });
+    Ok(Resp {
+        items: hits.clone(),
+        doc: Some(doc),
+    })
+}
+
 pub fn source(graph: &Graph, id: &str, sources: &std::path::Path) -> Result<Resp, String> {
     require(graph, id)?;
     let n = &graph.nodes[id];
@@ -519,10 +615,13 @@ pub fn source(graph: &Graph, id: &str, sources: &std::path::Path) -> Result<Resp
     Ok(Resp::one(v))
 }
 
-fn subgraph(graph: &Graph, id: &str) -> Result<Resp, String> {
+fn subgraph(graph: &Graph, id: &str, types: &[String]) -> Result<Resp, String> {
     require(graph, id)?;
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     for e in &graph.edges {
+        if !types.is_empty() && !types.iter().any(|t| t == &e.kind) {
+            continue;
+        }
         adj.entry(e.from.clone()).or_default().push(e.to.clone());
     }
     let mut reachable: HashSet<String> = HashSet::from([id.to_string()]);
@@ -547,13 +646,7 @@ fn subgraph(graph: &Graph, id: &str) -> Result<Resp, String> {
     };
     let mut used: Vec<String> = reachable.iter().cloned().collect();
     used.sort();
-    let items: Vec<Value> = used
-        .iter()
-        .map(|u| {
-            let kind = graph.nodes.get(u).map(|n| n.kind.clone()).unwrap_or_default();
-            json!({"id": u, "kind": kind})
-        })
-        .collect();
+    let items: Vec<Value> = used.iter().map(|u| card(graph, u)).collect();
     let doc = json!({"id": id, "used": used, "dead_weight": dead_weight});
     Ok(Resp {
         items,

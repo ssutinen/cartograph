@@ -109,8 +109,19 @@ enum Verb {
         #[arg(long = "type", value_delimiter = ',')]
         types: Vec<String>,
     },
-    Subgraph { id: String },
+    Subgraph {
+        id: String,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+    },
     Source { id: String },
+    Grep {
+        pattern: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     List {
         #[arg(long)]
         kind: Option<String>,
@@ -200,7 +211,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                 Verb::Cycles { min, file } => query::Verb::Cycles { min, file },
                 Verb::Hotspots { top } => query::Verb::Hotspots { top },
                 Verb::Trace { a, b, max_paths, types } => query::Verb::Trace { a, b, max_paths, types },
-                Verb::Subgraph { id } => query::Verb::Subgraph { id },
+                Verb::Subgraph { id, types } => query::Verb::Subgraph { id, types },
                 Verb::Source { id } => {
                     let sources = args.sources.clone().unwrap_or_else(|| {
                         args.graph
@@ -209,6 +220,27 @@ fn run(cli: Cli) -> Result<u8, String> {
                             .unwrap_or_else(|| PathBuf::from(".carto/sources"))
                     });
                     let resp = query::source(&g, &id, &sources)?;
+                    if resp.items.is_empty() {
+                        return Ok(1);
+                    }
+                    if args.json {
+                        let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
+                        print_line(&serde_json::to_string_pretty(&doc).unwrap());
+                    } else {
+                        for item in &resp.items {
+                            print_line(&serde_json::to_string(item).unwrap());
+                        }
+                    }
+                    return Ok(0);
+                }
+                Verb::Grep { pattern, path, limit } => {
+                    let sources = args.sources.clone().unwrap_or_else(|| {
+                        args.graph
+                            .parent()
+                            .map(|p| p.join("sources"))
+                            .unwrap_or_else(|| PathBuf::from(".carto/sources"))
+                    });
+                    let resp = query::grep(&sources, &pattern, path.as_deref(), limit)?;
                     if resp.items.is_empty() {
                         return Ok(1);
                     }

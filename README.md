@@ -41,15 +41,20 @@ carto query impact <id> [--type ...] [--direction in|out|both]
 carto query cycles [--min N] [--file]
 carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b> [--type imports,calls] [--max-paths N]
-carto query subgraph <id>                              # used-subgraph + dead weight
+carto query subgraph <id> [--type ...]                  # used-subgraph + dead weight
 carto query list [--kind K] [--package P] [--limit N]  # enumerate nodes
 carto query stats                                      # one-glance graph overview
 carto query diff <old.json> <new.json>                 # added/removed/changed nodes+edges
 carto query source <id> [--sources DIR]                # text of a file/doc; byte-span slice for symbol/test/module
+carto query grep <pattern> [--path PREFIX] [--limit N] # full-text over the sources cache: path:line:col + snippet
 ```
 
-`deps` items are edges plus an `id` field naming the neighbor node reached. `query --sources`
-defaults to `<graph dir>/sources` (the text cache written by `carto index`).
+`deps` items are edges plus an `id` field naming the neighbor node reached and a `node` card
+(`label`, `signature`, `loc`, `package`); `impact` and `subgraph` items carry the same card inline,
+so one hop shows what a neighbor is. Traversal prefers semantic edges (`calls`, `imports`, `tests`,
+`hosts`, …) over `references`/`contains` when no `--type` is given, so hop counts approximate
+semantic distance. `query --sources` defaults to `<graph dir>/sources` (the text cache written
+by `carto index`).
 
 Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` and
 `[build-dependencies]` are stored separately (`dev_dependencies` / `build_dependencies`)
