@@ -4,7 +4,7 @@ mod io;
 mod simple;
 mod traverse;
 
-pub use analysis::dupes;
+pub use analysis::{dupes, suggest};
 pub use io::{diff, grep, source};
 
 use clap::Subcommand;
@@ -110,6 +110,11 @@ pub enum Verb {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    Suggest {
+        id: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     Stats,
     Diff { a: PathBuf, b: PathBuf },
 }
@@ -153,7 +158,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Coupling { top } => analysis::coupling(db, *top),
         Verb::Cochange { min, top } => analysis::cochange(db, *min, *top),
         Verb::Stats => simple::stats(db),
-        Verb::Source { .. } | Verb::Grep { .. } | Verb::Dupes { .. } | Verb::Diff { .. } => {
+        Verb::Source { .. } | Verb::Grep { .. } | Verb::Dupes { .. } | Verb::Suggest { .. } | Verb::Diff { .. } => {
             Err("verb needs the sources dir or two graphs; handled by the CLI layer".to_string())
         }
     }
