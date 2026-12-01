@@ -1,0 +1,219 @@
+use carto::model::*;
+use carto::{config, index, query, validate};
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "carto",
+    version,
+    about = "Cartograph — index a codebase once into a queryable JSON graph (graph.json)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Init {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    Index {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".carto")]
+        out: PathBuf,
+    },
+    Query(QueryArgs),
+    Validate {
+        #[arg(long, default_value = ".carto/graph.json")]
+        graph: PathBuf,
+    },
+    Html {
+        #[arg(long, default_value = ".carto/graph.json")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".carto/dist/index.html")]
+        out: PathBuf,
+    },
+    Version,
+}
+
+#[derive(Args)]
+struct QueryArgs {
+    #[command(subcommand)]
+    verb: Verb,
+    #[arg(long, default_value = ".carto/graph.json", global = true)]
+    graph: PathBuf,
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Verb {
+    Node { id: String },
+    Deps {
+        id: String,
+        #[arg(long = "in")]
+        in_: bool,
+        #[arg(long = "out")]
+        out: bool,
+        #[arg(long = "both")]
+        both: bool,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+    },
+    Search {
+        term: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Impact {
+        id: String,
+        #[arg(long = "type", value_delimiter = ',')]
+        types: Vec<String>,
+        #[arg(long, default_value = "in")]
+        direction: String,
+    },
+    Cycles {
+        #[arg(long, default_value_t = 2)]
+        min: usize,
+        #[arg(long)]
+        file: bool,
+    },
+    Hotspots {
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    Trace {
+        a: String,
+        b: String,
+        #[arg(long, default_value_t = 10)]
+        max_paths: usize,
+    },
+    Subgraph { id: String },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("{}", json!({"error": msg}));
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load_graph(path: &PathBuf) -> Result<Graph, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("read {}: {e} (run `carto index` first)", path.display()))?;
+    Graph::from_json(&text)
+}
+
+fn run(cli: Cli) -> Result<u8, String> {
+    match cli.command {
+        Command::Init { root, force } => {
+            let p = config::init(&root, force)?;
+            println!(
+                "{}",
+                json!({"ok": true, "config": p.to_string_lossy()})
+            );
+            Ok(0)
+        }
+        Command::Index { root, config, out } => {
+            let outcome = index::run(&root, config.as_deref(), &out)?;
+            let g = &outcome.graph;
+            let count = |kind: &str| g.nodes.values().filter(|n| n.kind == kind).count();
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "graph": outcome.graph_path.to_string_lossy(),
+                    "out": outcome.out_dir.to_string_lossy(),
+                    "repo": g.repo.id,
+                    "head": g.repo.head,
+                    "dirty": g.repo.dirty,
+                    "nodes": g.nodes.len(),
+                    "edges": g.edges.len(),
+                    "workspaces": count(KIND_WORKSPACE),
+                    "packages": count(KIND_PACKAGE),
+                    "files": count(KIND_FILE),
+                    "symbols": count(KIND_SYMBOL),
+                    "tests": count(KIND_TEST),
+                    "docs": count(KIND_DOC),
+                    "seconds": (outcome.seconds * 1000.0).round() / 1000.0,
+                })
+            );
+            Ok(0)
+        }
+        Command::Query(args) => {
+            let g = load_graph(&args.graph)?;
+            let verb = match args.verb {
+                Verb::Node { id } => query::Verb::Node { id },
+                Verb::Deps { id, in_, out, both, types, depth } => {
+                    let dir = if both || (!in_ && !out) {
+                        "both"
+                    } else if in_ {
+                        "in"
+                    } else {
+                        "out"
+                    };
+                    query::Verb::Deps { id, dir: dir.to_string(), types, depth }
+                }
+                Verb::Search { term, kind, limit } => {
+                    query::Verb::Search { term, kind, limit }
+                }
+                Verb::Impact { id, types, direction } => {
+                    query::Verb::Impact { id, types, direction }
+                }
+                Verb::Cycles { min, file } => query::Verb::Cycles { min, file },
+                Verb::Hotspots { top } => query::Verb::Hotspots { top },
+                Verb::Trace { a, b, max_paths } => query::Verb::Trace { a, b, max_paths },
+                Verb::Subgraph { id } => query::Verb::Subgraph { id },
+            };
+            let resp = query::execute(&g, &verb)?;
+            if resp.items.is_empty() {
+                return Ok(1);
+            }
+            if args.json {
+                let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+            } else {
+                for item in &resp.items {
+                    println!("{}", serde_json::to_string(item).unwrap());
+                }
+            }
+            Ok(0)
+        }
+        Command::Validate { graph } => {
+            let g = load_graph(&graph)?;
+            let (report, ok) = validate::run(&g);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if ok { 0 } else { 2 })
+        }
+        Command::Html { graph, out } => Err(format!(
+            "carto html lands in v0.3 (spec section 10); v0.1 ships index/query/validate. graph: {}, out: {}",
+            graph.display(),
+            out.display()
+        )),
+        Command::Version => {
+            println!(
+                "{}",
+                json!({"name": "carto", "version": carto::version()})
+            );
+            Ok(0)
+        }
+    }
+}

@@ -1,0 +1,13 @@
+pub mod churn;
+pub mod config;
+pub mod index;
+pub mod manifest;
+pub mod model;
+pub mod query;
+pub mod rustparse;
+pub mod validate;
+pub mod walk;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
