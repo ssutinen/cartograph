@@ -1,5 +1,5 @@
 use crate::lang::{qual, text};
-use crate::rustparse::{CallSite, ImportBinding, ParsedFile, Symbol, UsePath};
+use crate::rustparse::{CallSite, ExportDecl, ImportBinding, ParsedFile, Symbol, UsePath};
 use tree_sitter::{Node, Parser};
 
 const BRANCH_KINDS: &[&str] = &[
@@ -23,6 +23,7 @@ struct State<'a> {
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
     imports: Vec<ImportBinding>,
+    exports: Vec<ExportDecl>,
     structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     field_uses: Vec<crate::rustparse::FieldUse>,
 }
@@ -61,6 +62,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         uses: Vec::new(),
         calls: Vec::new(),
         imports: Vec::new(),
+        exports: Vec::new(),
         structs: std::collections::HashMap::new(),
         field_uses: Vec::new(),
     };
@@ -83,6 +85,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         abi_names: Vec::new(),
         results: std::collections::HashMap::new(),
         import_bindings: st.imports,
+        exports: st.exports,
     }
 }
 
@@ -231,12 +234,111 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "export_statement" => {
-            if node.child_by_field_name("source").is_some() {
+            if let Some(src_node) = node.child_by_field_name("source") {
+                let raw = text(src_node, st.src).trim_matches('"').trim_matches('\'').to_string();
                 import_source(node, st);
+                if !raw.is_empty() {
+                    let clause = node.child_by_field_name("clause").or_else(|| {
+                        let mut c = node.walk();
+                        let found = node
+                            .children(&mut c)
+                            .find(|ch| ch.kind() == "export_clause" || ch.kind() == "namespace_export");
+                        found
+                    });
+                    match clause {
+                        Some(cl) if cl.kind() == "namespace_export" => {
+                            if let Some(id) = cl.named_children(&mut cl.walk()).find(|n| n.kind() == "identifier") {
+                                st.exports.push(ExportDecl {
+                                    name: text(id, st.src),
+                                    source: Some(raw.clone()),
+                                    imported: None,
+                                    star: false,
+                                    namespace: true,
+                                });
+                            }
+                        }
+                        Some(cl) => {
+                            let is_star = cl
+                                .children(&mut cl.walk())
+                                .any(|ch| ch.kind() == "*");
+                            if is_star {
+                                st.exports.push(ExportDecl {
+                                    name: String::new(),
+                                    source: Some(raw.clone()),
+                                    imported: None,
+                                    star: true,
+                                    namespace: false,
+                                });
+                            }
+                            let mut c2 = cl.walk();
+                            for spec in cl.named_children(&mut c2) {
+                                if spec.kind() != "export_specifier" {
+                                    continue;
+                                }
+                                let name = spec.child_by_field_name("name").map(|n| text(n, st.src)).unwrap_or_default();
+                                let alias = spec.child_by_field_name("alias").map(|n| text(n, st.src));
+                                let exported = alias.unwrap_or_else(|| name.clone());
+                                if !exported.is_empty() && exported != "default" {
+                                    st.exports.push(ExportDecl {
+                                        name: exported,
+                                        source: Some(raw.clone()),
+                                        imported: Some(name),
+                                        star: false,
+                                        namespace: false,
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            st.exports.push(ExportDecl {
+                                name: String::new(),
+                                source: Some(raw.clone()),
+                                imported: None,
+                                star: true,
+                                namespace: false,
+                            });
+                        }
+                    }
+                }
                 return;
             }
             if let Some(decl) = node.child_by_field_name("declaration") {
+                let is_default = node
+                    .children(&mut node.walk())
+                    .any(|ch| ch.kind() == "default");
+                let before = st.symbols.len();
                 visit(decl, st);
+                for s in &st.symbols[before..] {
+                    let name = if is_default { "default".to_string() } else { s.name.clone() };
+                    st.exports.push(ExportDecl {
+                        name,
+                        source: None,
+                        imported: None,
+                        star: false,
+                        namespace: false,
+                    });
+                }
+                return;
+            }
+            if let Some(cl) = node.child_by_field_name("clause") {
+                let mut c2 = cl.walk();
+                for spec in cl.named_children(&mut c2) {
+                    if spec.kind() != "export_specifier" {
+                        continue;
+                    }
+                    let name = spec.child_by_field_name("name").map(|n| text(n, st.src)).unwrap_or_default();
+                    let alias = spec.child_by_field_name("alias").map(|n| text(n, st.src));
+                    let exported = alias.unwrap_or_else(|| name.clone());
+                    if !exported.is_empty() && exported != "default" {
+                        st.exports.push(ExportDecl {
+                            name: exported,
+                            source: None,
+                            imported: Some(name),
+                            star: false,
+                            namespace: false,
+                        });
+                    }
+                }
             }
             return;
         }
@@ -714,6 +816,7 @@ fn collect_markup_expr(inner: &str, calls: &mut Vec<CallSite>) {
             uses: Vec::new(),
             calls: Vec::new(),
             imports: Vec::new(),
+            exports: Vec::new(),
             structs: std::collections::HashMap::new(),
             field_uses: Vec::new(),
         };

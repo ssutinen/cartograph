@@ -268,6 +268,8 @@ fn run(cli: Cli) -> Result<u8, String> {
                     "graph": outcome.graph_path.to_string_lossy(),
                     "out": outcome.out_dir.to_string_lossy(),
                     "repo": g.repo.id,
+                    "version": carto::version(),
+                    "commit": carto::build_commit(),
                     "head": g.repo.head,
                     "dirty": g.repo.dirty,
                     "nodes": g.nodes.len(),
@@ -310,7 +312,9 @@ fn run(cli: Cli) -> Result<u8, String> {
                         query::dupes(&db, &sources, *min_loc, *threshold, *limit, between.as_deref(), by.as_deref())?
                     }
                 }
-                query::Verb::Suggest { id, limit } => query::suggest(&db, &sources, id, *limit)?,
+                query::Verb::Suggest { id, limit, include_ambiguous } => {
+                    query::suggest(&db, &sources, id, *limit, *include_ambiguous)?
+                }
                 query::Verb::Diff { a, b } => {
                     let da = load_db(a)?;
                     let db2 = load_db(b)?;
@@ -343,7 +347,8 @@ fn run(cli: Cli) -> Result<u8, String> {
                         "stale_evidence": {"count": 0, "items": []},
                     })),
                 },
-                query::Verb::Coverage { id, observed } if *observed => {
+                query::Verb::Coverage { id, observed, include_ambiguous } if *observed => {
+                    let _ = include_ambiguous;
                     query::coverage_observed(&db, query::open_observed_opt(&observed_db).as_ref(), id)?
                 }
                 _ => query::execute(&db, &args.verb)?,
@@ -368,6 +373,14 @@ fn run(cli: Cli) -> Result<u8, String> {
                 }
             }
             if resp.items.is_empty() {
+                if matches!(&args.verb, query::Verb::Suggest { .. }) {
+                    if args.json {
+                        if let Some(doc) = &resp.doc {
+                            print_line(&serde_json::to_string_pretty(doc).unwrap());
+                        }
+                    }
+                    return Ok(0);
+                }
                 let evidence_verb = matches!(
                     &args.verb,
                     query::Verb::Coverage {

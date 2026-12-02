@@ -31,6 +31,8 @@ pub struct ParsedFile {
     pub abi_names: Vec<String>,
     pub results: std::collections::HashMap<String, Vec<String>>,
     pub import_bindings: Vec<ImportBinding>,
+    #[serde(default)]
+    pub exports: Vec<ExportDecl>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -39,6 +41,15 @@ pub struct ImportBinding {
     pub imported: Option<String>,
     pub namespace: bool,
     pub source: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExportDecl {
+    pub name: String,
+    pub source: Option<String>,
+    pub imported: Option<String>,
+    pub star: bool,
+    pub namespace: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -65,6 +76,8 @@ pub struct ModuleDecl {
     pub path_attr: Option<String>,
     pub span: (usize, usize),
     pub loc: u64,
+    #[serde(default)]
+    pub is_pub: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -165,6 +178,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         abi_names: st.abi_names,
         results: std::collections::HashMap::new(),
         import_bindings: Vec::new(),
+        exports: Vec::new(),
     }
 }
 
@@ -506,6 +520,7 @@ fn visit(node: Node, st: &mut State) {
                     inline,
                     path_attr,
                     name,
+                    is_pub: node_is_pub(node, st.src),
                 });
                 if inline {
                     st.scope.push(st.modules.last().unwrap().name.clone());
@@ -622,7 +637,6 @@ fn visit(node: Node, st: &mut State) {
                     }
                 }
             }
-            return;
         }
         "field_expression" => {
             let is_call_fn = node
@@ -653,7 +667,32 @@ fn visit(node: Node, st: &mut State) {
                     let sub = attr_export_to(&attrs);
                     st.ts_exports.push((tn, sub));
                 }
-
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    for v in body.children(&mut c) {
+                        if v.kind() != "enum_variant" {
+                            continue;
+                        }
+                        let Some(vn) = v.child_by_field_name("name").map(|x| text(x, st.src)) else {
+                            continue;
+                        };
+                        if let Some(vbody) = v.child_by_field_name("body") {
+                            let fields = st.structs.entry(vn).or_default();
+                            let mut c2 = vbody.walk();
+                            for ch in vbody.children(&mut c2) {
+                                if ch.kind() == "field_declaration" {
+                                    if let Some(fn_node) = ch.child_by_field_name("name") {
+                                        let ty = ch
+                                            .child_by_field_name("type")
+                                            .map(|t| text(t, st.src))
+                                            .unwrap_or_default();
+                                        fields.insert(text(fn_node, st.src), ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return;
         }

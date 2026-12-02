@@ -374,7 +374,7 @@ pub fn coverage_observed(
 ) -> Result<Resp, String> {
     require(graph, id)?;
     let Some(obs) = obs else {
-        let mut resp = super::simple::coverage(graph, id)?;
+        let mut resp = super::simple::coverage(graph, id, false)?;
         if let Some(doc) = resp.doc.as_mut() {
             doc["observed"] = json!(false);
             doc["fallback"] = json!("no observed.db present; static coverage only (run `carto trace merge` first)");

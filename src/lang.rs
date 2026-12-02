@@ -288,8 +288,8 @@ pub fn ts_import_binding_maps(
     parsed: &BTreeMap<String, ParsedFile>,
     ts_files: &HashSet<String>,
     aliases: &[crate::tsconfig::TsAlias],
-) -> (HashMap<String, Vec<(String, String)>>, HashMap<String, Vec<(String, String)>>) {
-    let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
+) -> (HashMap<String, Vec<(String, String, String)>>, HashMap<String, Vec<(String, String)>>) {
+    let mut names: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut namespaces: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (f, pf) in parsed {
         for b in &pf.import_bindings {
@@ -297,12 +297,142 @@ pub fn ts_import_binding_maps(
                 if b.namespace {
                     namespaces.entry(f.clone()).or_default().push((b.local.clone(), target));
                 } else {
-                    names.entry(f.clone()).or_default().push((b.local.clone(), target));
+                    let imported = b.imported.clone().unwrap_or_else(|| b.local.clone());
+                    names.entry(f.clone()).or_default().push((b.local.clone(), imported, target));
                 }
             }
         }
     }
     (names, namespaces)
+}
+
+pub struct TsFileExports {
+    pub local: HashMap<String, String>,
+    pub named_reexport: HashMap<String, (String, String)>,
+    pub stars: Vec<String>,
+    pub namespaces: HashMap<String, String>,
+}
+
+pub enum TsExportResolution {
+    Found(String, String),
+    Ambiguous(Vec<(String, String)>),
+    NotFound,
+}
+
+pub fn ts_export_tables(
+    parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
+) -> HashMap<String, TsFileExports> {
+    let mut tables: HashMap<String, TsFileExports> = HashMap::new();
+    for (f, pf) in parsed {
+        let mut t = TsFileExports {
+            local: HashMap::new(),
+            named_reexport: HashMap::new(),
+            stars: Vec::new(),
+            namespaces: HashMap::new(),
+        };
+        for e in &pf.exports {
+            if e.star {
+                if let Some(src) = &e.source {
+                    t.stars.push(src.clone());
+                }
+            } else if e.namespace {
+                if let Some(src) = &e.source {
+                    t.namespaces.insert(e.name.clone(), src.clone());
+                }
+            } else if let Some(src) = &e.source {
+                let imported = e.imported.clone().unwrap_or_else(|| e.name.clone());
+                t.named_reexport.insert(e.name.clone(), (src.clone(), imported));
+            } else {
+                let local = e.imported.clone().unwrap_or_else(|| e.name.clone());
+                t.local.insert(e.name.clone(), local);
+            }
+        }
+        tables.insert(f.clone(), t);
+    }
+    let _ = (ts_files, aliases);
+    tables
+}
+
+pub fn resolve_ts_export(
+    file: &str,
+    name: &str,
+    tables: &HashMap<String, TsFileExports>,
+    parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
+) -> TsExportResolution {
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    resolve_ts_export_inner(file, name, tables, parsed, ts_files, aliases, &mut visited)
+}
+
+fn resolve_ts_export_inner(
+    file: &str,
+    name: &str,
+    tables: &HashMap<String, TsFileExports>,
+    parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
+    visited: &mut HashSet<(String, String)>,
+) -> TsExportResolution {
+    if !visited.insert((file.to_string(), name.to_string())) {
+        return TsExportResolution::NotFound;
+    }
+    let result = resolve_ts_export_step(file, name, tables, parsed, ts_files, aliases, visited);
+    visited.remove(&(file.to_string(), name.to_string()));
+    result
+}
+
+fn resolve_ts_export_step(
+    file: &str,
+    name: &str,
+    tables: &HashMap<String, TsFileExports>,
+    parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
+    visited: &mut HashSet<(String, String)>,
+) -> TsExportResolution {
+    let ex = match tables.get(file) {
+        Some(t) => t,
+        None => return TsExportResolution::NotFound,
+    };
+    if let Some(local_name) = ex.local.get(name) {
+        return TsExportResolution::Found(file.to_string(), local_name.clone());
+    }
+    if let Some(pf) = parsed.get(file) {
+        if pf.symbols.iter().any(|s| s.name == name) {
+            return TsExportResolution::Found(file.to_string(), name.to_string());
+        }
+    }
+    if let Some((src_raw, imported)) = ex.named_reexport.get(name) {
+        if let Some(tf) = crate::tsconfig::resolve_ts_specifier(file, src_raw, ts_files, aliases) {
+            return resolve_ts_export_inner(&tf, imported, tables, parsed, ts_files, aliases, visited);
+        }
+        return TsExportResolution::NotFound;
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for star_raw in &ex.stars {
+        if name == "default" {
+            continue;
+        }
+        if let Some(tf) = crate::tsconfig::resolve_ts_specifier(file, star_raw, ts_files, aliases) {
+            match resolve_ts_export_inner(&tf, name, tables, parsed, ts_files, aliases, visited) {
+                TsExportResolution::Found(f, n) => {
+                    if !found.contains(&(f.clone(), n.clone())) {
+                        found.push((f, n));
+                    }
+                }
+                TsExportResolution::Ambiguous(v) => return TsExportResolution::Ambiguous(v),
+                TsExportResolution::NotFound => {}
+            }
+        }
+    }
+    match found.len() {
+        0 => TsExportResolution::NotFound,
+        1 => TsExportResolution::Found(found[0].0.clone(), found[0].1.clone()),
+        _ => TsExportResolution::Ambiguous(found),
+    }
 }
 
 pub fn resolve_ts_import(from_file: &str, raw: &str, ts_files: &HashSet<String>) -> Option<String> {
@@ -356,6 +486,22 @@ fn resolve_receiver_type(
     }
 }
 
+fn lookup_through_exports(
+    tf: &str,
+    name: &str,
+    ts_exports: &HashMap<String, TsFileExports>,
+    all_parsed: &BTreeMap<String, ParsedFile>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
+) -> Option<TsExportResolution> {
+    if let Some(pf) = all_parsed.get(tf) {
+        if pf.symbols.iter().any(|s| s.name == name) {
+            return None;
+        }
+    }
+    Some(resolve_ts_export(tf, name, ts_exports, all_parsed, ts_files, aliases))
+}
+
 pub fn emit_calls(
     g: &mut Graph,
     parsed: &BTreeMap<String, ParsedFile>,
@@ -363,8 +509,11 @@ pub fn emit_calls(
     file_imports: &HashMap<String, Vec<String>>,
     file_pkg: &HashMap<String, String>,
     ws_fn_names: &HashSet<String>,
-    ts_name_imports: &HashMap<String, Vec<(String, String)>>,
+    ts_name_imports: &HashMap<String, Vec<(String, String, String)>>,
     ts_ns_imports: &HashMap<String, Vec<(String, String)>>,
+    ts_exports: &HashMap<String, TsFileExports>,
+    ts_files: &HashSet<String>,
+    aliases: &[crate::tsconfig::TsAlias],
 ) -> HashMap<String, (u64, u64)> {
     let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
     let mut go_pkg_fns: HashMap<String, HashMap<String, Vec<(String, bool)>>> = HashMap::new();
@@ -530,20 +679,32 @@ pub fn emit_calls(
                     if added == 0 {
                         let no_imports: Vec<String> = Vec::new();
                         let imports = file_imports.get(f).unwrap_or(&no_imports);
-                        let empty_names: Vec<(String, String)> = Vec::new();
+                        let empty_names: Vec<(String, String, String)> = Vec::new();
                         let empty_ns: Vec<(String, String)> = Vec::new();
                         let is_go = f.ends_with(".go");
                         let name_bindings = ts_name_imports.get(f).unwrap_or(&empty_names);
                         let ns_bindings = ts_ns_imports.get(f).unwrap_or(&empty_ns);
                         let mut cands: Vec<String> = Vec::new();
                         let mut certain = false;
+                        let mut ambiguous = false;
                         for tf in imports {
+                            let bound_name = if is_go {
+                                call.callee.clone()
+                            } else if call.method {
+                                call.callee.clone()
+                            } else {
+                                name_bindings
+                                    .iter()
+                                    .find(|(l, _, t)| l == &call.callee && t == tf)
+                                    .map(|(_, imp, _)| imp.clone())
+                                    .unwrap_or_else(|| call.callee.clone())
+                            };
                             let allowed = if is_go {
                                 true
                             } else if call.method {
                                 ns_bindings.iter().any(|(l, t)| l == &call.receiver && t == tf)
                             } else {
-                                let ok = name_bindings.iter().any(|(l, t)| l == &call.callee && t == tf);
+                                let ok = name_bindings.iter().any(|(l, _, t)| l == &call.callee && t == tf);
                                 if ok {
                                     certain = true;
                                 }
@@ -554,7 +715,7 @@ pub fn emit_calls(
                             }
                             if let Some(tpf) = all_parsed.get(tf) {
                                 for s2 in &tpf.symbols {
-                                    if s2.kind == "fn" && s2.name == call.callee {
+                                    if s2.kind == "fn" && s2.name == bound_name {
                                         let id = format!("symbol:{tf}::{}", s2.qual);
                                         if !cands.contains(&id) {
                                             cands.push(id);
@@ -562,12 +723,56 @@ pub fn emit_calls(
                                     }
                                 }
                             }
+                            if is_go {
+                                continue;
+                            }
+                            if let Some(res) = lookup_through_exports(
+                                tf,
+                                &bound_name,
+                                ts_exports,
+                                all_parsed,
+                                ts_files,
+                                aliases,
+                            ) {
+                                match res {
+                                    TsExportResolution::Found(f2, n2) => {
+                                        if let Some(tpf) = all_parsed.get(&f2) {
+                                            for s2 in &tpf.symbols {
+                                                if s2.kind == "fn" && s2.name == n2 {
+                                                    let id = format!("symbol:{f2}::{}", s2.qual);
+                                                    if !cands.contains(&id) {
+                                                        cands.push(id);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        certain = true;
+                                    }
+                                    TsExportResolution::Ambiguous(v) => {
+                                        ambiguous = true;
+                                        for (f2, n2) in v {
+                                            if let Some(tpf) = all_parsed.get(&f2) {
+                                                for s2 in &tpf.symbols {
+                                                    if s2.kind == "fn" && s2.name == n2 {
+                                                        let id = format!("symbol:{f2}::{}", s2.qual);
+                                                        if !cands.contains(&id) {
+                                                            cands.push(id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TsExportResolution::NotFound => {}
+                                }
+                            }
                         }
                         if cands.len() == 1 && certain && !call.method {
                             g.add_edge(&caller_id, &cands[0], EDGE_CALLS, CONF_CERTAIN, None);
                         } else {
+                            let reason = if ambiguous { "ambiguous-reexport" } else { "imported-name-match" };
                             for c in &cands {
-                                g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some("imported-name-match"));
+                                g.add_edge(&caller_id, c, EDGE_CALLS, CONF_INFERRED, Some(reason));
                             }
                         }
                         added += cands.len();
@@ -723,6 +928,16 @@ pub fn rust_parse(path: &str, src: &[u8]) -> ParsedFile {
     rustparse::parse_file(path, src)
 }
 
+fn lang_family_of(path: &str) -> &'static str {
+    if path.ends_with(".rs") {
+        "rust"
+    } else if path.ends_with(".go") {
+        "go"
+    } else {
+        "ts"
+    }
+}
+
 pub fn add_field_nodes_and_edges(
     g: &mut Graph,
     parsed: &BTreeMap<String, ParsedFile>,
@@ -763,7 +978,9 @@ pub fn add_field_nodes_and_edges(
             by_field.entry(field.clone()).or_default().push((tn.clone(), f.clone()));
         }
     }
+    let mut ambiguous_counts: HashMap<(String, String), u64> = HashMap::new();
     for (f, pf) in parsed {
+        let fam = lang_family_of(f);
         for fu in &pf.field_uses {
             let caller_id = if fu.caller.is_empty() {
                 format!("file:{f}")
@@ -778,13 +995,19 @@ pub fn add_field_nodes_and_edges(
             if !fu.type_name.is_empty() {
                 if let Some(files) = type_files.get(&fu.type_name) {
                     for tf in files {
-                        if field_index.contains_key(&(fu.type_name.clone(), fu.field.clone())) {
+                        if lang_family_of(tf) == fam
+                            && field_index.contains_key(&(fu.type_name.clone(), fu.field.clone()))
+                        {
                             targets.push((fu.type_name.clone(), tf.clone()));
                         }
                     }
                 }
             } else if let Some(list) = by_field.get(&fu.field) {
-                targets = list.clone();
+                targets = list
+                    .iter()
+                    .filter(|(_, tf)| lang_family_of(tf) == fam)
+                    .cloned()
+                    .collect();
             }
             targets.sort();
             targets.dedup();
@@ -803,14 +1026,20 @@ pub fn add_field_nodes_and_edges(
                     }
                 }
                 _ => {
+                    let counter = if fu.write { "ambiguous_writes" } else { "ambiguous_reads" };
                     for (tn, tf) in &targets {
                         let tid = format!("symbol:{tf}::{tn}::{}", fu.field);
                         if g.nodes.contains_key(&tid) {
-                            g.add_edge(&caller_id, &tid, kind, CONF_INFERRED, Some("field-name-ambiguous"));
+                            *ambiguous_counts.entry((tid, counter.to_string())).or_insert(0) += 1;
                         }
                     }
                 }
             }
+        }
+    }
+    for ((tid, counter), count) in ambiguous_counts {
+        if let Some(n) = g.nodes.get_mut(&tid) {
+            n.extra.insert(counter, json!(count));
         }
     }
 }

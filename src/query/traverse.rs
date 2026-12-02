@@ -5,7 +5,15 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-pub(crate) fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth: usize, external: bool) -> Result<Resp, String> {
+pub(crate) fn deps(
+    db: &Connection,
+    id: &str,
+    dir: &str,
+    types: &[String],
+    depth: usize,
+    external: bool,
+    include_ambiguous: bool,
+) -> Result<Resp, String> {
     require(db, id)?;
     let mut seen_edges: BTreeMap<(String, String, String), (Edge, String)> = BTreeMap::new();
     let mut nodes: HashSet<String> = HashSet::from([id.to_string()]);
@@ -13,7 +21,7 @@ pub(crate) fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth
     for _ in 0..depth.max(1) {
         let mut next: Vec<(String, u8)> = Vec::new();
         for (cur, _) in &frontier {
-            for e in edge_rows(db, cur, dir, types)? {
+            for e in edge_rows_opts(db, cur, dir, types, include_ambiguous)? {
                 let other = if e.from == *cur { e.to.clone() } else { e.from.clone() };
                 seen_edges.insert((e.from.clone(), e.kind.clone(), e.to.clone()), (e.clone(), other.clone()));
                 if nodes.insert(other.clone()) {
@@ -67,7 +75,13 @@ pub(crate) fn deps(db: &Connection, id: &str, dir: &str, types: &[String], depth
     })
 }
 
-pub(crate) fn impact(db: &Connection, id: &str, types: &[String], direction: &str) -> Result<Resp, String> {
+pub(crate) fn impact(
+    db: &Connection,
+    id: &str,
+    types: &[String],
+    direction: &str,
+    include_ambiguous: bool,
+) -> Result<Resp, String> {
     require(db, id)?;
     let mut visited: HashSet<String> = HashSet::from([id.to_string()]);
     let mut rings: Vec<Vec<String>> = vec![vec![id.to_string()]];
@@ -75,7 +89,7 @@ pub(crate) fn impact(db: &Connection, id: &str, types: &[String], direction: &st
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for cur in &frontier {
-            for e in edge_rows(db, cur, direction, types)? {
+            for e in edge_rows_opts(db, cur, direction, types, include_ambiguous)? {
                 let nb = if direction == "out" {
                     if e.from == *cur { e.to.clone() } else { e.from.clone() }
                 } else if direction == "in" {
@@ -113,11 +127,18 @@ pub(crate) fn impact(db: &Connection, id: &str, types: &[String], direction: &st
     })
 }
 
-pub(crate) fn trace(db: &Connection, a: &str, b: &str, max_paths: usize, types: &[String]) -> Result<Resp, String> {
+pub(crate) fn trace(
+    db: &Connection,
+    a: &str,
+    b: &str,
+    max_paths: usize,
+    types: &[String],
+    include_ambiguous: bool,
+) -> Result<Resp, String> {
     require(db, a)?;
     require(db, b)?;
     let neighbors = |cur: &str| -> Result<Vec<(String, String)>, String> {
-        let mut v: Vec<(String, String)> = edge_rows(db, cur, "both", types)?
+        let mut v: Vec<(String, String)> = edge_rows_opts(db, cur, "both", types, include_ambiguous)?
             .into_iter()
             .map(|e| {
                 if e.from == cur {
@@ -195,12 +216,12 @@ pub(crate) fn trace(db: &Connection, a: &str, b: &str, max_paths: usize, types: 
     })
 }
 
-pub(crate) fn subgraph(db: &Connection, id: &str, types: &[String]) -> Result<Resp, String> {
+pub(crate) fn subgraph(db: &Connection, id: &str, types: &[String], include_ambiguous: bool) -> Result<Resp, String> {
     require(db, id)?;
     let mut reachable: HashSet<String> = HashSet::from([id.to_string()]);
     let mut queue = VecDeque::from([id.to_string()]);
     while let Some(cur) = queue.pop_front() {
-        for e in edge_rows(db, &cur, "out", types)? {
+        for e in edge_rows_opts(db, &cur, "out", types, include_ambiguous)? {
             if reachable.insert(e.to.clone()) {
                 queue.push_back(e.to);
             }
