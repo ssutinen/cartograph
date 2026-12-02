@@ -1,5 +1,28 @@
 # AGENTS.md — working on cartograph itself
 
+## STANDING RULE — persistent directive: dogfood carto on this repo
+
+Any agent working in this repository uses `carto` itself as the default way to
+read, navigate, and answer questions about the code. Do not reach for
+file-reading tools (`read_file`, `grep`, `sed`, `cat`) on indexed paths
+(`src/`, `tests/`, `build.rs`) when the graph can answer — that is the failure
+mode this rule exists to prevent.
+
+Default workflow for any question or change about this repo's code:
+
+1. `cargo build --release` if the binary may be stale, then
+   `./target/release/carto index --root . --out .carto --changed`
+2. Answer from the graph: `carto query overview`, `search`, `node`,
+   `deps`, `impact`, `source <id> --head N`, `suggest`, `coverage`,
+   `dupes`, `plan --diff HEAD`
+3. Before editing, run `carto plan --diff HEAD` (or on the target ids) and
+   follow its tests/docs/risk sections
+4. Tests: `cargo test` (or `carto trace run cargo-test`)
+
+Direct file access is fine when the graph genuinely cannot help: editing the
+explicit target files of the current task, reading compiler/build error
+context, and reading this AGENTS.md / README.md. When in doubt, query first.
+
 This repository is the source of `carto`, a tool that indexes a codebase into a
 queryable graph. **The tool is available to explore this repo itself** — do not
 read the whole tree by hand; index it and query it.
