@@ -6,7 +6,7 @@ Three layers, strictly one-directional: tree-sitter + manifest parsers → `grap
 
 ## Status
 
-v0.5 — Rust + Go + TypeScript/Svelte tree-sitter indexing, Cargo/go.mod/package.json manifests, churn, all query verbs, validate, the HTML bundle (`carto html`), and the local evidence layer (`carto trace` + `query observed`/`drift`/`coverage --observed`).
+v0.6 — change planner on top of v0.5 (Rust + Go + TypeScript/Svelte indexing, manifests, churn, all query verbs, validate, the HTML bundle, and the local evidence layer `carto trace` + `query observed`/`drift`/`coverage --observed`): trustworthy edges (no cross-crate calls into `#[cfg(test)]`/private items or local closures), brief-by-default `deps`/`impact` with `--full`/`--fields`, stale-graph reporting at query time + `carto index --changed`, struct-field nodes with `constructs`/`reads` edges, `[[bindings]]` → `generates` edges for generated code, `dupes --protocol`, semantic-only blast radius in `suggest`, `carto plan`, and `carto trace run cargo-test`.
 
 ## Install / build
 
@@ -19,6 +19,7 @@ cargo build --release   # binary: target/release/carto
 ```sh
 carto init                          # write .carto.toml (languages, ignores, deployables, contracts, generated)
 carto index                         # parse tree -> .carto/graph.db (+ .carto/sources/ text cache)
+carto index --changed               # reindex only files changed since the last index (fast)
 carto query search cap_abi          # JSONL answers on stdout, pipeable with jq
 carto export --graph .carto/graph.db --out graph.json   # canonical JSON for diffs/review
 carto query impact package:cap-abi --json
@@ -36,9 +37,9 @@ carto version
 
 ```
 carto query node <id>                                  # metadata + summary
-carto query deps <id> [--in|--out|--both] [--type imports,calls] [--depth N] [--external]  # --external adds per-file external_imports to the doc
-carto query search <term> [--kind symbol|file|package] [--limit N]
-carto query impact <id> [--type ...] [--direction in|out|both]
+carto query deps <id> [--in|--out|--both] [--type imports,calls] [--depth N] [--external] [--full] [--fields a,b,c]  # brief by default (id,type,confidence,reason,path); --full = full node cards; --external adds per-file external_imports
+carto query search <term> [--kind symbol|file|package] [--limit N]   # label in original case + path
+carto query impact <id> [--type ...] [--direction in|out|both] [--full] [--fields a,b,c]   # brief by default, like deps
 carto query cycles [--min N] [--file]
 carto query hotspots [--top N]                         # complexity x churn
 carto query trace <a> <b> [--type imports,calls] [--max-paths N]
@@ -49,7 +50,8 @@ carto query suggest <id> [--limit N]                  # ranked refactor suggesti
 carto query smells [--min-complexity N] [--min-loc N] [--top N]   # long-method / god-file smell detection
 carto query coupling [--top N]                         # fan-in/fan-out + instability per package/file (imports edges)
 carto query cochange [--min N] [--top N]               # file pairs that commit together (from git history, stored at index time)
-carto query dupes [--min-loc N] [--threshold F] [--limit N]       # near-duplicate symbol bodies via token-set similarity over the sources cache
+carto query dupes [--min-loc N] [--threshold F] [--limit N] [--protocol] [--between dirA dirB] [--by file]  # token-set similarity over the sources cache; --protocol groups units sharing external/ABI names (IDF-weighted Jaccard); --between/--by file work in both modes
+carto plan [ids...] [--diff [rev]] [--root .] [--graph .carto/graph.db] [--json]   # change plan: tests to run, recipes to regenerate, docs to update, copies to fix, risk
 carto query observed <id>                              # execution evidence for a node/edge from observed.db (hits, spans, provenance)
 carto query drift [--all]                              # actual-vs-possible diff: possible_not_observed (+edges) / observed_not_provable / stale_evidence
 carto query coverage <id> --observed                   # tests that demonstrably executed the node (falls back to static without evidence)
@@ -75,6 +77,8 @@ Drift semantics: `declared_deps` is `[dependencies]` only; `[dev-dependencies]` 
 and never counted as drift. `calls` edges are certain within a file; cross-file calls
 resolved through imports are inferred (`reason: "imported-name-match"`).
 
+Staleness: at query time, files named in an answer are compared against `.carto/sources/`; changed ones are reported as `stale` (a field with `--json`, one stderr line otherwise). `carto index --changed` reindexes just those files and rebuilds their edges.
+
 All output is JSON — one line per result (JSONL), or a single document with `--json`. Exit codes: `0` success, `1` empty result (an `{"empty": true, ...}` marker is printed to stderr), `2` error. Unknown node IDs fail with a `did you mean:` suggestion. Pipe JSONL to jq for lean fields, e.g. `carto query deps file:src/main.rs | jq -r '.id'`.
 
 Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbol:crates/cap-abi/src/lib.rs::parse_document`, `package:cap-abi`, `contract:cap-abi`, `deployable:server`, `generated:assemblies`, `doc:docs/architecture/bus.md`. Package IDs use the **manifest package name**, not `[repo] name` — this repo indexes as `package:carto`, not `package:cartograph`. Module IDs are `module:<path>::<name>`.
@@ -84,7 +88,7 @@ Node IDs are stable and human-readable: `file:crates/cap-abi/src/lib.rs`, `symbo
 Single versioned SQLite database (`meta.formatVersion = 2`; `carto` refuses graphs with a newer formatVersion than it supports): `nodes(id, kind, label, path, package, complexity, churn, drift, doc)` with `doc` holding the full node JSON, `edges(from_id, to_id, type, confidence, reason)` indexed on both endpoints and type, and `meta` holding repo/generator/cycles/summaries. The tool version is `carto version` / `Cargo.toml` and is stamped into every graph as `generator.version`. Queries run as indexed SQL; `carto export` reconstructs the byte-identical JSON document.
 
 - **Nodes**: `repo`, `workspace` (cargo/go/npm), `package` (crate / go package / npm package), `module`, `file`, `symbol`, `test`, `doc`, plus config-declared `deployable`, `contract`, `generated`, `recipe`. The Rust parser also re-parses macro invocation bodies (`cfg_if!`/`cfg_rt!`-style token trees), so feature-gated `mod` declarations and items are indexed; their spans are offset back into the file.
-- **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts` (config + `capabilities.json`), `implements` (contract `implemented_by` globs), `loads` (generated `aliases` mentioned in sources), `generated_by`. Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
+- **Edges**: `contains`, `imports`, `calls`, `tests`, `references`, `hosts` (config + `capabilities.json`), `implements` (contract `implemented_by` globs), `loads` (generated `aliases` mentioned in sources), `generated_by`, plus field-level `constructs` (struct literal sets the field) / `reads` (field access) and `generates` (Rust type/field → generated binding type/field via `[[bindings]]`). Every edge carries `confidence: "certain" | "inferred"`; inferred edges always carry a `reason`. Inference is never laundered as fact.
 - **Metadata**: language, LOC, byte span, signature, symbol kind, per-file churn (commits + last-touch from git log), cyclomatic complexity, declared vs. actual package deps with the delta flagged as `drift`, precomputed per-package summaries, and package/file cycle reports.
 - `contains` is a forest rooted at the repo; packages ship pre-collapsed, and queries on a collapsed node answer at aggregate level.
 
@@ -98,6 +102,7 @@ carto trace adapt llvm-cov --input coverage.json       # translate `cargo llvm-c
 carto trace adapt go-test --input go-test.json --root .  # translate `go test -json` into span events (certain; package→dir via go.mod, Elapsed→duration)
 carto trace record [--check]                           # validate schema, resolve IDs against graph.db, report findings (--check exits 1 on findings; advisory only)
 carto trace merge [--session GLOB] [--out .carto/observed.db]   # fold sessions into observed.db (idempotent per session, always rebuildable)
+carto trace run cargo-test -- <cargo test args>        # run tests, fold output through the cargo-test adapter, append execute events (build/profiles kept under target/carto-trace/)
 carto trace forget --before YYYY-MM-DD                 # prune old local trace files (hygiene, not policy)
 carto query observed <id> [--observed-db PATH]         # hits, edges, spans, provenance for a node
 carto query drift [--all] [--observed-db PATH]         # possible_not_observed / observed_not_provable / stale_evidence, always with session scope + sha
@@ -130,6 +135,16 @@ hosts = ["contract:cap-abi"]
 path = "assemblies"
 recipe = "just:caps"
 aliases = ["caps/"]             # source mentions of these strings -> loads edges
+# fast_recipe/fast_when = a cheaper recipe when only these paths changed (used by `carto plan`)
+# fast_recipe = "just:caps-fast"
+# fast_when = ["crates/cap-abi/*", "crates/cap-*/*"]
+
+# Generated bindings bridged to their source (ts-rs, or any generator): types/fields
+# deriving the tool get `generates` edges to the files under `out`; `recipe` reruns the generator.
+# [[bindings]]
+# tool = "ts-rs"
+# out = "web/src/types"
+# recipe = "just:types"
 
 # Local trace evidence (v0.5). Empty runners = no adapters configured; the tool stays silent.
 # [trace]
@@ -162,7 +177,8 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 | v0.2 | Go + TS/Svelte parsers, manifest parsers, churn metrics, wasm-transit fully | **this** |
 | v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links); semantic zoom/Sugiyama next |
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | **this** (in the bundle: impact rings + dimming, saved views in localStorage, subgraph highlight + dead-weight list) |
-| v0.5 | Local evidence layer: trace event schema, `carto trace record/merge/forget` + cargo-test adapter, `observed.db`, `query observed`/`drift`/`coverage --observed` | **this** |
+| v0.5 | Local evidence layer: trace event schema, `carto trace record/merge/forget` + cargo-test adapter, `observed.db`, `query observed`/`drift`/`coverage --observed` | shipped |
+| v0.6 | Change planner: trustworthy call edges, brief `deps`/`impact`, staleness + `index --changed`, field `constructs`/`reads`, `[[bindings]]` `generates`, `dupes --protocol`, `carto plan`, `trace run cargo-test`, semantic-only blast radius | **this** |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
 | v2 | History mode, diff-based impact, MCP server over the query core | |
 | v3 | Incremental indexing, Mermaid/dot export, agent-facing AGENTS.md generation | |

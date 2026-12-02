@@ -6,6 +6,7 @@ pub mod index;
 pub mod lang;
 pub mod manifest;
 pub mod model;
+pub mod plan;
 pub mod query;
 pub mod rustparse;
 pub mod trace;

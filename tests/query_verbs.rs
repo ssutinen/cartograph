@@ -474,3 +474,58 @@ fn dupes_protocol_groups_by_shared_abi_names() {
         "--between web tools shows the a/b pair: {v}"
     );
 }
+
+#[test]
+fn suggest_blast_radius_uses_semantic_edges_only() {
+    let dir = fixture_dir("radius");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["suggest", "symbol:crates/alpha/src/lib.rs::run", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let n = v["impactSet"].as_u64().unwrap();
+    assert!(n < 200, "semantic radius is small: {n}");
+    assert!(n >= 1, "radius still lists real callers: {n}");
+}
+
+#[test]
+fn plan_lists_tests_regenerate_docs_copies_risk() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-plan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"plan\"\n\n[[generated]]\npath = \"assemblies\"\nrecipe = \"just:caps\"\nfast_recipe = \"just:caps-fast\"\nfast_when = [\"crates/cap-*/*\"]\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/app/src/lib.rs",
+            "pub fn compute(x: u32) -> u32 {\n    x + 1\n}\n",
+        ),
+        (
+            "crates/app/tests/app_test.rs",
+            "use app::compute;\n#[test]\nfn computes() {\n    assert_eq!(compute(1), 2);\n}\n",
+        ),
+        ("docs/notes.md", "# Notes\nSee crates/app/src/lib.rs compute.\n"),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let mut cmd = carto();
+    cmd.args(["plan", "symbol:crates/app/src/lib.rs::compute", "--root", dir.to_str().unwrap(), "--graph"])
+        .arg(dir.join(".carto/graph.db"))
+        .arg("--json");
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "plan: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let cmds: Vec<&str> = v["tests"].as_array().unwrap().iter().filter_map(|t| t["command"].as_str()).collect();
+    assert!(cmds.iter().any(|c| *c == "cargo test -p app --test app_test"), "plan lists the covering cargo command: {cmds:?}");
+    assert!(v["docs"].as_array().unwrap().iter().any(|d| d["doc"].as_str().unwrap_or("").contains("notes.md")), "plan lists referencing docs: {v}");
+    assert!(v["regenerate"].is_array());
+    assert!(v["risk"].is_array());
+}
