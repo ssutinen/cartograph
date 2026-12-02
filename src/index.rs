@@ -161,7 +161,7 @@ pub fn run_changed(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> R
     crate::lang::add_file_nodes(&mut g, &sources.lang, &sources.lang_of, &file_pkg, &churn, &repo_id);
     add_rust_module_symbol_nodes(&mut g, &sources.rust, &file_pkg, &modules.mod_node_of_file, &churn);
     let docs_changed: Vec<String> = disc.docs.iter().filter(|f| changed_set.contains(*f)).cloned().collect();
-    add_doc_nodes(&mut g, &repo_id, &docs_changed, &churn);
+    add_doc_nodes(&mut g, &root, &repo_id, &docs_changed, &churn);
     crate::lang::add_config_edges(&mut g, &root, &cfg.contracts, &cfg.deployables, &cfg.generated, &disc.ts)?;
     let mut imports = resolve_rust_imports(
         &mut g,
@@ -212,7 +212,7 @@ pub fn run_changed(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> R
     add_test_edges(&mut g, &sources.rust);
     crate::lang::add_field_nodes_and_edges(&mut g, &sources.all, &file_pkg);
     add_binding_edges(&mut g, &sources.all, &cfg.bindings);
-    add_doc_reference_edges(&mut g, &root, &disc, &sources.rust)?;
+    add_doc_reference_edges(&mut g, &root, &disc, &sources.rust, &file_pkg)?;
     for (f, (u, x)) in &unresolved {
         if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
             n.extra.insert("unresolved_sites".to_string(), json!(u));
@@ -417,7 +417,7 @@ fn run_inner(root: &Path, config_path: Option<&Path>, out_dir: &Path, _changed_o
     );
     crate::lang::add_file_nodes(&mut g, &sources.lang, &sources.lang_of, &file_pkg, &inputs.churn, &repo_id);
     add_rust_module_symbol_nodes(&mut g, &sources.rust, &file_pkg, &modules.mod_node_of_file, &inputs.churn);
-    add_doc_nodes(&mut g, &repo_id, &inputs.disc.docs, &inputs.churn);
+    add_doc_nodes(&mut g, &root, &repo_id, &inputs.disc.docs, &inputs.churn);
     add_config_nodes(&mut g, &repo_id, &inputs.cfg);
     crate::lang::add_config_edges(&mut g, &root, &inputs.cfg.contracts, &inputs.cfg.deployables, &inputs.cfg.generated, &inputs.disc.ts)?;
 
@@ -455,7 +455,7 @@ fn run_inner(root: &Path, config_path: Option<&Path>, out_dir: &Path, _changed_o
     add_test_edges(&mut g, &sources.rust);
     crate::lang::add_field_nodes_and_edges(&mut g, &sources.all, &file_pkg);
     add_binding_edges(&mut g, &sources.all, &inputs.cfg.bindings);
-    add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust)?;
+    add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust, &file_pkg)?;
     for (f, (u, x)) in &unresolved {
         if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
             n.extra.insert("unresolved_sites".to_string(), json!(u));
@@ -1091,6 +1091,7 @@ fn add_rust_module_symbol_nodes(
 
 fn add_doc_nodes(
     g: &mut Graph,
+    root: &Path,
     repo_id: &str,
     docs: &[String],
     churn: &HashMap<String, (u64, Option<String>)>,
@@ -1102,6 +1103,14 @@ fn add_doc_nodes(
         n.path = Some(d.clone());
         n.language = Some("markdown".to_string());
         n.churn = churn_of(churn, d);
+        if let Ok(text) = std::fs::read_to_string(root.join(d)) {
+            if let Some(title) = text.lines().find(|l| l.starts_with("# ")) {
+                n.extra.insert(
+                    "title".to_string(),
+                    json!(title.trim_start_matches('#').trim()),
+                );
+            }
+        }
         g.add_node(n);
         g.add_edge(repo_id, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
     }
@@ -1515,6 +1524,7 @@ fn add_call_edges(
     changed_names: &HashSet<String>,
 ) -> HashMap<String, (u64, u64)> {
     let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut test_crate_fallback: HashSet<(String, String)> = HashSet::new();
     for (f, pf) in parsed {
         let own_pkg = file_pkg.get(f).cloned().unwrap_or_default();
         let fmp = modules
@@ -1736,6 +1746,26 @@ fn add_call_edges(
                 }
             }
             if added == 0 {
+                if caller_id.starts_with("test:") && !call.method && call.path.len() >= 2 {
+                    if let Some((tp, _)) =
+                        resolve_call_path(&call.path, &own_pkg, &fmp, &modules.crate_to_pkg)
+                    {
+                        if let Some(rf) = modules.pkg_root_file.get(&tp) {
+                            let tid = format!("file:{rf}");
+                            if g.nodes.contains_key(&tid)
+                                && test_crate_fallback.insert((caller_id.clone(), tid.clone()))
+                            {
+                                g.add_edge(
+                                    &caller_id,
+                                    &tid,
+                                    EDGE_TESTS,
+                                    CONF_INFERRED,
+                                    Some("crate-call-fallback"),
+                                );
+                            }
+                        }
+                    }
+                }
                 let entry = unresolved.entry(f.clone()).or_insert((0, 0));
                 if is_workspace_path(&call.path, &modules.crate_to_pkg)
                     || (!call.method && ws_fn_names.contains(&call.callee))
@@ -1782,8 +1812,14 @@ fn add_doc_reference_edges(
     root: &Path,
     disc: &Discovered,
     parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
 ) -> Result<(), String> {
     let mut name_index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut name_files: HashMap<String, HashSet<String>> = HashMap::new();
+    let file_of_id = |id: &str| -> String {
+        let no_prefix = id.splitn(2, ':').nth(1).unwrap_or("");
+        no_prefix.split("::").next().unwrap_or("").to_string()
+    };
     for (f, pf) in parsed {
         for s in &pf.symbols {
             if s.name.len() >= 4 {
@@ -1795,7 +1831,11 @@ fn add_doc_reference_edges(
                 name_index
                     .entry(s.name.to_lowercase())
                     .or_default()
-                    .push(id);
+                    .push(id.clone());
+                name_files
+                    .entry(s.name.to_lowercase())
+                    .or_default()
+                    .insert(file_of_id(&id));
             }
         }
     }
@@ -1816,11 +1856,53 @@ fn add_doc_reference_edges(
         let lower = text.to_lowercase();
         let mut by_name: BTreeSet<String> = BTreeSet::new();
         let mut by_path: BTreeSet<String> = BTreeSet::new();
+        let doc_dir = Path::new(d)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut scope: Option<HashSet<String>> = None;
+        if !doc_dir.is_empty() {
+            let prefix = format!("{doc_dir}/");
+            let mut pkgs: HashSet<String> = HashSet::new();
+            for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()) {
+                if f.starts_with(&prefix) {
+                    if let Some(p) = file_pkg.get(f) {
+                        if !p.is_empty() {
+                            pkgs.insert(p.clone());
+                        }
+                    }
+                }
+            }
+            if pkgs.len() == 1 {
+                let pkg = pkgs.iter().next().unwrap();
+                scope = Some(
+                    disc.rust
+                        .iter()
+                        .chain(disc.go.iter())
+                        .chain(disc.ts.iter())
+                        .filter(|f| file_pkg.get(*f).map(|p| p == pkg).unwrap_or(false))
+                        .map(|f| f.clone())
+                        .collect(),
+                );
+            }
+        }
         for token in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
             let t = token.to_lowercase();
             if t.len() >= 4 {
+                let common = name_files.get(&t).map(|s| s.len()).unwrap_or(0);
+                if common > 5 {
+                    continue;
+                }
                 if let Some(ids) = name_index.get(&t) {
-                    by_name.extend(ids.iter().cloned());
+                    for id in ids {
+                        let f = file_of_id(id);
+                        if let Some(s) = &scope {
+                            if !s.contains(&f) {
+                                continue;
+                            }
+                        }
+                        by_name.insert(id.clone());
+                    }
                 }
             }
         }
@@ -1895,7 +1977,32 @@ fn compute_cycles(g: &mut Graph, manifests: &Manifests, disc: &Discovered) {
     let pkg_adj = g.adjacency(EDGE_IMPORTS, &pkg_ids);
     g.cycles.package = tarjan_scc(&pkg_ids, &pkg_adj);
     let file_ids: Vec<String> = disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).map(|f| format!("file:{f}")).collect();
-    let file_adj = g.adjacency(EDGE_IMPORTS, &file_ids);
+    let file_set: HashSet<&String> = file_ids.iter().collect();
+    let pkg_of = |id: &str| -> String {
+        g.nodes
+            .get(id)
+            .and_then(|n| n.package.clone())
+            .unwrap_or_default()
+    };
+    let mut file_adj: HashMap<String, Vec<String>> = HashMap::new();
+    for e in &g.edges {
+        if e.kind != EDGE_IMPORTS || !file_set.contains(&e.from) || !file_set.contains(&e.to) {
+            continue;
+        }
+        let from_rust = disc.rust.iter().any(|f| e.from == format!("file:{f}"));
+        let to_rust = disc.rust.iter().any(|f| e.to == format!("file:{f}"));
+        if from_rust && to_rust {
+            let fp = pkg_of(&e.from);
+            if !fp.is_empty() && fp == pkg_of(&e.to) {
+                continue;
+            }
+        }
+        file_adj.entry(e.from.clone()).or_default().push(e.to.clone());
+    }
+    for v in file_adj.values_mut() {
+        v.sort();
+        v.dedup();
+    }
     g.cycles.file = tarjan_scc(&file_ids, &file_adj);
 }
 

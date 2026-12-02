@@ -314,10 +314,10 @@ fn plan_docs(
             doc_seen.entry(from).or_default().push(format!("{to} ({})", reason.unwrap_or_default()));
         }
     }
-    let mut doc_keys: Vec<&String> = doc_seen.keys().collect();
-    doc_keys.sort();
-    for k in doc_keys {
-        let refs = &doc_seen[k];
+    let mut doc_keys: Vec<(&String, &Vec<String>)> = doc_seen.iter().collect();
+    doc_keys.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+    doc_keys.truncate(10);
+    for (k, refs) in doc_keys {
         out.push(json!({
             "doc": k,
             "references": refs,

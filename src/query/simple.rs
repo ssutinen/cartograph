@@ -328,6 +328,17 @@ pub(crate) fn coverage(db: &Connection, id: &str, include_ambiguous: bool) -> Re
                     test_ids.insert(row.map_err(|e| e.to_string())?);
                 }
             }
+            let mut stmt = db
+                .prepare(
+                    "SELECT from_id FROM edges WHERE to_id=?1 AND type IN ('tests','calls') AND from_id LIKE 'test:%'",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                test_ids.insert(row.map_err(|e| e.to_string())?);
+            }
         }
     }
     let mut cache: HashMap<String, Value> = HashMap::new();
@@ -346,8 +357,8 @@ pub(crate) fn search(db: &Connection, term: &str, kind: Option<&str>, limit: usi
     }
     let t = term.to_lowercase();
     let sql = match kind {
-        Some(k) => format!("SELECT id, kind, label, path FROM nodes WHERE kind='{k}' ORDER BY id"),
-        None => "SELECT id, kind, label, path FROM nodes ORDER BY id".to_string(),
+        Some(k) => format!("SELECT id, kind, label, path, doc FROM nodes WHERE kind='{k}' ORDER BY id"),
+        None => "SELECT id, kind, label, path, doc FROM nodes ORDER BY id".to_string(),
     };
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -357,20 +368,34 @@ pub(crate) fn search(db: &Connection, term: &str, kind: Option<&str>, limit: usi
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut hits: Vec<(i64, String, Value)> = Vec::new();
     for row in rows {
-        let (id, k, label, path) = row.map_err(|e| e.to_string())?;
+        let (id, k, label, path, doc_json) = row.map_err(|e| e.to_string())?;
         let label_lc = label.as_deref().unwrap_or_default().to_lowercase();
         let s_id = fuzzy(&t, &id.to_lowercase());
         let s_label = fuzzy(&t, &label_lc);
-        if let Some(score) = [s_id, s_label].into_iter().flatten().max() {
+        let mut title: Option<String> = None;
+        let mut s_title = None;
+        if k == "doc" {
+            if let Ok(dv) = serde_json::from_str::<Value>(&doc_json) {
+                title = dv
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if let Some(t_ref) = &title {
+                    s_title = fuzzy(&t, &t_ref.to_lowercase());
+                }
+            }
+        }
+        if let Some(score) = [s_id, s_label, s_title].into_iter().flatten().max() {
             hits.push((
                 -score,
                 id.clone(),
-                json!({"id": id, "kind": k, "label": label, "path": path, "score": score}),
+                json!({"id": id, "kind": k, "label": label, "path": path, "title": title, "score": score}),
             ));
         }
     }
