@@ -184,6 +184,54 @@ pub(crate) fn cycles(db: &Connection, min: usize, file: bool) -> Result<Resp, St
     })
 }
 
+pub(crate) fn overview(db: &Connection) -> Result<Resp, String> {
+    let stats = stats(db)?;
+    let stats_doc = stats.doc.clone().unwrap_or(Value::Null);
+    let lean_stats = json!({
+        "repo": stats_doc.get("repo").cloned().unwrap_or(Value::Null),
+        "nodes": stats_doc.get("nodes").cloned().unwrap_or(Value::Null),
+        "edges": stats_doc.get("edges").cloned().unwrap_or(Value::Null),
+        "byKind": stats_doc.get("byKind").cloned().unwrap_or(Value::Null),
+        "cycles": stats_doc.get("cycles").cloned().unwrap_or(Value::Null),
+        "drift": stats_doc.get("drift").cloned().unwrap_or(Value::Null),
+    });
+    let hot = hotspots(db, 5)?;
+    let sm = super::analysis::smells(db, 0, 0, 5)?;
+    let lean_hot: Vec<Value> = hot
+        .items
+        .iter()
+        .map(|h| json!({"id": h["id"], "score": h["score"]}))
+        .collect();
+    let lean_smells: Vec<Value> = sm
+        .items
+        .iter()
+        .map(|s| json!({"id": s["id"], "smell": s["smell"]}))
+        .collect();
+    let ids_of = |kind: &str| -> Result<Vec<String>, String> {
+        let mut stmt = db
+            .prepare("SELECT id FROM nodes WHERE kind=?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![kind], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    };
+    let packages = ids_of("package")?;
+    let modules = ids_of("module")?;
+    let doc = json!({
+        "stats": lean_stats,
+        "packages": packages,
+        "modules": modules,
+        "hotspotsTop5": lean_hot,
+        "smellsTop5": lean_smells,
+    });
+    Ok(Resp::one(doc))
+}
+
 pub(crate) fn hotspots(db: &Connection, top: usize) -> Result<Resp, String> {
     let mut stmt = db
         .prepare("SELECT id, kind, complexity, churn FROM nodes WHERE complexity IS NOT NULL")
