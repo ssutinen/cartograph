@@ -483,7 +483,11 @@ fn protocol_names(body: &str, abi: &std::collections::HashSet<String>) -> BTreeS
                     aliases.insert(name.to_string());
                 }
             }
-            from = j.max(start + 1);
+            from = if j > start {
+                j
+            } else {
+                (start + body[start..].chars().next().map_or(1, |c| c.len_utf8())).min(b.len())
+            };
         }
     }
     let mut i = 0usize;

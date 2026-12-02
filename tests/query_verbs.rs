@@ -476,6 +476,50 @@ fn dupes_protocol_groups_by_shared_abi_names() {
 }
 
 #[test]
+fn dupes_protocol_survives_multibyte_idents() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-proto-utf8-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\", \"typescript\"]\n\n[repo]\nname = \"proto-utf8\"\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/abi/Cargo.toml", "[package]\nname = \"abi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/abi/src/lib.rs",
+            "#[no_mangle]\npub extern \"C\" fn widget_alloc(len: usize) -> usize {\n    len\n}\n",
+        ),
+        (
+            "web/a.mjs",
+            "// 設定ファイル: multibyte comment\nexport function runA(p) {\n  const 設定 = getExports();\n  const ptr = 設定.widget_alloc(p.length);\n  return ptr;\n}\n",
+        ),
+        ("tools/b.mjs", "const ex = getExports();\nexport function runB(p) {\n  return ex.widget_alloc(p.length);\n}\n"),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["dupes", "--protocol", "--by", "file", "--min-loc", "1", "--json"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stderr.contains("panicked"), "dupes --protocol must not panic on multibyte idents: {stderr}");
+    assert_eq!(o.status.code(), Some(0), "dupes --protocol failed: {stderr}");
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout))
+        .unwrap_or_else(|e| panic!("output must be JSON, not a panic: {e}: {}", String::from_utf8_lossy(&o.stdout)));
+    let groups = v["groups"].as_array().unwrap();
+    let hit = groups.iter().find(|g| {
+        let ps: Vec<&str> = g["paths"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        ps.iter().any(|p| p.contains("a.mjs")) && ps.iter().any(|p| p.contains("b.mjs"))
+    });
+    assert!(hit.is_some(), "a.mjs and b.mjs share the ABI protocol despite multibyte idents: {v}");
+}
+
+#[test]
 fn suggest_blast_radius_uses_semantic_edges_only() {
     let dir = fixture_dir("radius");
     index(&dir, ".carto");
