@@ -1,6 +1,6 @@
 [package]
 name = "carto"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 description = "Cartograph: index a codebase once into a queryable SQLite graph (graph.db); render it for humans and agents."

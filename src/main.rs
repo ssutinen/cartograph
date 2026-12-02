@@ -454,10 +454,17 @@ fn run(cli: Cli) -> Result<u8, String> {
                             "id": item["id"], "smell": item["smell"], "loc": item["loc"], "complexity": item["complexity"],
                         }))
                         .unwrap(),
-                        query::Verb::Dupes { .. } => serde_json::to_string(&json!({
-                            "a": item["a"], "b": item["b"], "similarity": item["similarity"],
-                        }))
-                        .unwrap(),
+                        query::Verb::Dupes { .. } => {
+                            let mut brief = serde_json::Map::new();
+                            for k in ["a", "b", "similarity", "jaccard", "shared", "members"] {
+                                if let Some(v) = item.get(k) {
+                                    if !v.is_null() {
+                                        brief.insert(k.to_string(), v.clone());
+                                    }
+                                }
+                            }
+                            serde_json::to_string(&Value::Object(brief)).unwrap()
+                        }
                         _ => serde_json::to_string(item).unwrap(),
                     };
                     print_line(&line);
