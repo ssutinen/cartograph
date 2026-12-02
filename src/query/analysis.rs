@@ -263,12 +263,25 @@ pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize, include_
     Ok(Resp { items, doc: Some(doc) })
 }
 
-fn token_set(text: &str) -> BTreeSet<String> {
+pub fn token_set(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
         .map(|t| t.to_lowercase())
         .filter(|t| !RUST_KEYWORDS.contains(&t.as_str()))
         .collect()
+}
+
+pub fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
 }
 
 struct Body {
@@ -401,13 +414,8 @@ pub fn dupes(
             if smaller / larger < threshold {
                 continue;
             }
-            let inter = ta.intersection(tb).count() as f64;
-            let union = (ta.len() + tb.len()) as f64 - inter;
-            if union <= 0.0 {
-                continue;
-            }
-            let sim = inter / union;
-            if sim >= threshold {
+            let sim = jaccard(ta, tb);
+            if sim > 0.0 && sim >= threshold {
                 pairs.push((
                     sim,
                     json!({"a": ida, "b": idb, "pathA": pa, "pathB": pb, "similarity": (sim * 1000.0).round() / 1000.0, "locA": loca, "locB": locb}),

@@ -5,7 +5,7 @@ mod io;
 mod simple;
 mod traverse;
 
-pub use analysis::{dupes, dupes_protocol, suggest};
+pub use analysis::{dupes, dupes_protocol, jaccard, suggest, token_set};
 pub use common::require;
 pub use evidence::{coverage_observed, drift, observed, open_observed_opt};
 pub use io::{diff, grep, source};

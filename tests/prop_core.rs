@@ -1,7 +1,9 @@
 use carto::lang::glob_match;
+use carto::query::jaccard;
+use carto::query::token_set;
 use carto::model::{normalize_rel, tarjan_scc};
 use proptest::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn reference_glob_match(pat: &str, name: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
@@ -233,4 +235,80 @@ proptest! {
         prop_assert_eq!(normalize_rel(&format!("a/{}/../b", extra)), "a/b");
         prop_assert_eq!(normalize_rel(""), ".");
     }
+}
+
+
+proptest! {
+    #[test]
+    fn token_set_tokens_are_clean(text in "[A-Za-z0-9_ !@#$%^&*()\\-\\+=\\[\\]{};':\",.<>/?\\\\|`~]{0,60}") {
+        for t in token_set(&text) {
+            prop_assert!(t.len() >= 2, "token {:?} shorter than 2", t);
+            prop_assert!(t.chars().all(|c| c.is_alphanumeric()), "token {:?} not alphanumeric", t);
+            prop_assert_eq!(t.as_str(), t.to_lowercase(), "token {:?} not lowercase", t);
+            prop_assert!(!matches!(t.as_str(), "fn" | "let" | "mut" | "pub" | "use" | "if" | "else" | "for" | "while" | "return" | "match" | "struct" | "impl" | "mod" | "fn"), "keyword {:?} leaked", t);
+        }
+    }
+
+    #[test]
+    fn token_set_splits_on_non_alphanumeric(text in "[qw]{0,10}", sep in prop::sample::select(vec![" ", "-", "/", ".", ",", "(", ")", "{", "}"]), tail in "[qz]{2,10}") {
+        let joined = format!("{}{}{}", text, sep, tail);
+        let toks = token_set(&joined);
+        let want: BTreeSet<String> = [text.as_str(), tail.as_str()]
+            .into_iter()
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_string())
+            .collect();
+        prop_assert_eq!(toks, want);
+    }
+
+    #[test]
+    fn token_set_empty_on_noise_and_keywords(s in "[ !@#$%^&*()\\-\\+=\\[\\]]{0,20}", kw in prop::sample::select(vec!["fn", "let", "mut", "pub", "use", "if", "else", "for", "while", "return", "match", "struct", "impl", "mod"])) {
+        let text = format!("{s} {kw} {s}");
+        prop_assert!(token_set(&text).is_empty());
+    }
+
+    #[test]
+    fn jaccard_is_symmetric_in_unit_interval(a in token_strategy(), b in token_strategy()) {
+        let s = jaccard(&a, &b);
+        prop_assert!(s >= 0.0 && s <= 1.0, "jaccard out of range: {}", s);
+        prop_assert_eq!(s, jaccard(&b, &a));
+    }
+
+    #[test]
+    fn jaccard_identical_sets_are_one_disjoint_are_zero(a in token_strategy()) {
+        if !a.is_empty() {
+            prop_assert_eq!(jaccard(&a, &a), 1.0);
+        }
+        let b: BTreeSet<String> = (0..a.len()).map(|i| format!("disjoint_{i}")).collect();
+        if !a.is_empty() {
+            prop_assert_eq!(jaccard(&a, &b), 0.0);
+        }
+    }
+
+    #[test]
+    fn jaccard_subset_bound(a in token_strategy(), extra in "[A-Za-z0-9_]{2,8}") {
+        let mut b = a.clone();
+        b.insert(extra.to_lowercase());
+        if a.is_empty() {
+            prop_assert_eq!(jaccard(&a, &b), 0.0);
+        } else if b.len() == a.len() {
+            prop_assert_eq!(jaccard(&a, &b), 1.0);
+        } else {
+            let s = jaccard(&a, &b);
+            let expected = a.len() as f64 / (a.len() + 1) as f64;
+            prop_assert!((s - expected).abs() < 1e-12, "subset jaccard {} != {}", s, expected);
+        }
+    }
+
+    #[test]
+    fn jaccard_empty_is_zero(a in token_strategy()) {
+        let empty: BTreeSet<String> = BTreeSet::new();
+        prop_assert_eq!(jaccard(&empty, &a), 0.0);
+        prop_assert_eq!(jaccard(&a, &empty), 0.0);
+        prop_assert_eq!(jaccard(&empty, &empty), 0.0);
+    }
+}
+
+fn token_strategy() -> impl Strategy<Value = BTreeSet<String>> {
+    prop::collection::vec("[A-Za-z0-9_]{0,8}", 0..=20).prop_map(|v| v.into_iter().collect())
 }
