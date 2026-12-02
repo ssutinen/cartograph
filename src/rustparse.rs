@@ -29,7 +29,7 @@ pub struct ParsedFile {
     pub field_uses: Vec<FieldUse>,
     pub ts_exports: Vec<(String, String)>,
     pub abi_names: Vec<String>,
-    pub results: std::collections::HashMap<String, Vec<String>>,
+    pub results: std::sync::Arc<std::collections::HashMap<String, Vec<String>>>,
     pub import_bindings: Vec<ImportBinding>,
     #[serde(default)]
     pub exports: Vec<ExportDecl>,
@@ -176,7 +176,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         field_uses: st.field_uses,
         ts_exports: st.ts_exports,
         abi_names: st.abi_names,
-        results: std::collections::HashMap::new(),
+        results: std::sync::Arc::new(std::collections::HashMap::new()),
         import_bindings: Vec::new(),
         exports: Vec::new(),
     }

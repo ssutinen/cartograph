@@ -7,7 +7,7 @@ description = "Cartograph: index a codebase once into a queryable SQLite graph (
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.8"
 ignore = "0.4"
