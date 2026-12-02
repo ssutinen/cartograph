@@ -939,6 +939,107 @@ fn longest_suffix_match(name: &[&str], id: &[String]) -> usize {
     l
 }
 
+pub fn run_cargo_test(
+    graph: &Path,
+    root: &Path,
+    args: &[String],
+    out_dir: &Path,
+) -> Result<Value, String> {
+    let target_dir = root.join("target").join("carto-trace");
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("create {}: {e}", target_dir.display()))?;
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.arg("test").args(args).current_dir(root).env("CARGO_TARGET_DIR", &target_dir);
+    let output = cmd.output().map_err(|e| format!("spawn cargo test: {e}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    let tmp = std::env::temp_dir().join(format!("carto-run-{}.txt", std::process::id()));
+    std::fs::write(&tmp, &text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let report = adapt_cargo_test(graph, Some(&tmp), out_dir)?;
+    let _ = std::fs::remove_file(&tmp);
+    let trace_path = report
+        .get("out")
+        .and_then(|v| v.as_str())
+        .map(|s| std::path::PathBuf::from(s))
+        .ok_or_else(|| "adapt produced no trace file".to_string())?;
+    let executed_tests = add_execute_events(graph, &trace_path)?;
+    let mut report = report;
+    report["runner"] = json!(RUNTIME_RUST_TEST);
+    report["executed_tests"] = json!(executed_tests);
+    report["target_dir"] = json!(target_dir.to_string_lossy());
+    report["disk_note"] = json!("build artifacts and profiles live in target/carto-trace/ (a subdirectory of the existing target/); delete that directory to reclaim disk; no sibling target directory is created");
+    report["exit_code"] = json!(output.status.code().unwrap_or(-1));
+    Ok(report)
+}
+
+fn add_execute_events(graph: &Path, trace_path: &Path) -> Result<usize, String> {
+    let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
+    check_format_version(&conn)?;
+    let text = std::fs::read_to_string(trace_path).map_err(|e| format!("read {}: {e}", trace_path.display()))?;
+    let mut test_ids: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v["event"] == EV_SPAN_BEGIN {
+                if let Some(t) = v["test_id"].as_str() {
+                    let span = v["span"].as_str().unwrap_or(t).to_string();
+                    if !test_ids.iter().any(|(_, t2)| t2 == t) {
+                        test_ids.push((span, t.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let mut extra: Vec<TraceEvent> = Vec::new();
+    for (span_name, tid) in &test_ids {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut frontier = vec![tid.clone()];
+        while let Some(cur) = frontier.pop() {
+            let mut stmt = conn
+                .prepare("SELECT to_id FROM edges WHERE type='calls' AND from_id=?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![cur], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let to = row.map_err(|e| e.to_string())?;
+                if seen.insert(to.clone()) {
+                    frontier.push(to.clone());
+                    if to.starts_with("symbol:") {
+                        extra.push(TraceEvent {
+                            t: 0,
+                            span: span_name.clone(),
+                            runtime: RUNTIME_RUST_TEST.to_string(),
+                            event: "execute".to_string(),
+                            confidence: CONF_INFERRED.to_string(),
+                            reason: Some("static-calls-from-test".to_string()),
+                            parent: None,
+                            test_id: Some(tid.clone()),
+                            status: None,
+                            from: Some(tid.clone()),
+                            to: None,
+                            node: Some(to),
+                            identity: None,
+                            message: None,
+                            count: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !extra.is_empty() {
+        let mut out = text.clone();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for ev in &extra {
+            out.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+            out.push('\n');
+        }
+        std::fs::write(trace_path, out).map_err(|e| format!("write {}: {e}", trace_path.display()))?;
+    }
+    Ok(test_ids.len())
+}
+
 pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> Result<Value, String> {
     if !graph.exists() {
         return Err(format!(

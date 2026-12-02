@@ -219,16 +219,23 @@ pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize, include_
         suggestions.push(json!({"kind": "no-coverage", "detail": "no tests reach this symbol (even transitively)", "severity": 50}));
     }
 
-    let semantic = [
-        crate::model::EDGE_CALLS.to_string(),
-        crate::model::EDGE_TESTS.to_string(),
-        crate::model::EDGE_READS.to_string(),
-        crate::model::EDGE_CONSTRUCTS.to_string(),
-        crate::model::EDGE_GENERATES.to_string(),
-        crate::model::EDGE_IMPORTS.to_string(),
-    ];
+    let semantic: Vec<String> = ["calls", "constructs", "reads", "generates", "selects"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let imp = crate::query::traverse::impact(db, id, &semantic, "in", include_ambiguous)?;
-    let impact_size = imp.doc.as_ref().and_then(|d| d.get("set")).and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
+    let impact_set: Vec<String> = imp
+        .doc
+        .as_ref()
+        .and_then(|d| d.get("set"))
+        .and_then(|s| s.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let symbol_level: Vec<&String> = impact_set
+        .iter()
+        .filter(|i| i.starts_with("symbol:") || i.starts_with("test:"))
+        .collect();
+    let impact_size = symbol_level.len();
     if impact_size > 30 {
         suggestions.push(json!({"kind": "wide-blast-radius", "detail": format!("{impact_size} nodes impacted"), "severity": (impact_size / 5) as u64}));
     }
@@ -238,7 +245,11 @@ pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize, include_
             .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
     });
     suggestions.truncate(limit);
-    let items = suggestions.clone();
+    let items = if suggestions.is_empty() {
+        vec![json!({"kind": "ok", "detail": "no risks found", "severity": 0})]
+    } else {
+        suggestions.clone()
+    };
     let doc = json!({
         "id": id,
         "kind": kind,

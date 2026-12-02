@@ -36,6 +36,19 @@ enum Command {
         changed: bool,
     },
     Query(QueryArgs),
+    Plan {
+        ids: Vec<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        diff: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        include_ambiguous: bool,
+    },
     Export {
         #[arg(long, default_value = ".carto/graph.db")]
         graph: PathBuf,
@@ -95,6 +108,17 @@ enum TraceCmd {
         traces: PathBuf,
         #[arg(long)]
         before: String,
+    },
+    Run {
+        runner: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long, default_value = ".carto/graph.db")]
+        graph: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value = ".carto/traces")]
+        out_dir: PathBuf,
     },
     Adapt {
         runner: String,
@@ -427,6 +451,32 @@ fn run(cli: Cli) -> Result<u8, String> {
             }
             Ok(0)
         }
+        Command::Plan { ids, diff, root, graph, json, include_ambiguous } => {
+            let db = load_db(&graph)?;
+            let sources = graph.parent().map(|p| p.join("sources")).unwrap_or_else(|| PathBuf::from(".carto/sources"));
+            let observed_db = graph.parent().map(|p| p.join("observed.db")).unwrap_or_else(|| PathBuf::from(".carto/observed.db"));
+            let cfg = config::load(&root)?;
+            let doc = carto::plan::run(
+                &db,
+                &sources,
+                if observed_db.exists() { Some(observed_db.as_path()) } else { None },
+                &root,
+                &cfg,
+                &carto::plan::PlanArgs {
+                    ids: ids.clone(),
+                    diff: diff.clone(),
+                    include_ambiguous,
+                },
+            )?;
+            if json {
+                print_line(&serde_json::to_string_pretty(&doc).unwrap());
+            } else {
+                for line in serde_json::to_string(&doc).unwrap().lines() {
+                    print_line(line);
+                }
+            }
+            Ok(0)
+        }
         Command::Validate { graph, json } => {
             let g = Graph::from_db(&graph)?;
             let (report, ok) = validate::run(&g);
@@ -476,6 +526,14 @@ fn run(cli: Cli) -> Result<u8, String> {
                 print_line(&report.to_string());
                 Ok(0)
             }
+            TraceCmd::Run { runner, args, graph, root, out_dir } => match runner.as_str() {
+                "cargo-test" => {
+                    let report = carto::trace::run_cargo_test(&graph, &root, &args, &out_dir)?;
+                    print_line(&report.to_string());
+                    Ok(0)
+                }
+                other => Err(format!("trace run: unsupported runner {other} (supported: cargo-test)")),
+            },
             TraceCmd::Adapt {
                 runner,
                 graph,
