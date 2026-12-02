@@ -571,3 +571,18 @@ fn plan_lists_tests_for_single_package_repo() {
         "plan lists unit test: {cmds:?}"
     );
 }
+
+#[test]
+fn overview_combines_stats_modules_hotspots_smells() {
+    let dir = fixture_dir("overview");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["overview", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "overview: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v["stats"]["byKind"]["symbol"].as_u64().unwrap() > 0, "stats embedded: {v}");
+    assert!(v["packages"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("package:")));
+    assert!(!v["modules"].as_array().unwrap().is_empty(), "modules listed: {v}");
+    assert!(!v["hotspotsTop5"].as_array().unwrap().is_empty());
+    assert!(v["smellsTop5"].is_array());
+}

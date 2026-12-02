@@ -184,6 +184,36 @@ pub(crate) fn cycles(db: &Connection, min: usize, file: bool) -> Result<Resp, St
     })
 }
 
+pub(crate) fn overview(db: &Connection) -> Result<Resp, String> {
+    let stats = stats(db)?;
+    let stats_doc = stats.doc.clone().unwrap_or(Value::Null);
+    let hot = hotspots(db, 5)?;
+    let sm = super::analysis::smells(db, 0, 0, 5)?;
+    let ids_of = |kind: &str| -> Result<Vec<String>, String> {
+        let mut stmt = db
+            .prepare("SELECT id FROM nodes WHERE kind=?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![kind], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    };
+    let packages = ids_of("package")?;
+    let modules = ids_of("module")?;
+    let doc = json!({
+        "stats": stats_doc,
+        "packages": packages,
+        "modules": modules,
+        "hotspotsTop5": hot.items,
+        "smellsTop5": sm.items,
+    });
+    Ok(Resp::one(doc))
+}
+
 pub(crate) fn hotspots(db: &Connection, top: usize) -> Result<Resp, String> {
     let mut stmt = db
         .prepare("SELECT id, kind, complexity, churn FROM nodes WHERE complexity IS NOT NULL")

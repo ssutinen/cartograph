@@ -154,6 +154,7 @@ pub enum Verb {
         include_ambiguous: bool,
     },
     Stats,
+    Overview,
     Diff { a: PathBuf, b: PathBuf },
 }
 
@@ -209,6 +210,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
         Verb::Coupling { top } => analysis::coupling(db, *top),
         Verb::Cochange { min, top } => analysis::cochange(db, *min, *top),
         Verb::Stats => simple::stats(db),
+        Verb::Overview => simple::overview(db),
         Verb::Source { .. } | Verb::Grep { .. } | Verb::Dupes { .. } | Verb::Suggest { .. } | Verb::Diff { .. } => {
             Err("verb needs the sources dir or two graphs; handled by the CLI layer".to_string())
         }
