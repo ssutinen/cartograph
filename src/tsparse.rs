@@ -83,7 +83,7 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         field_uses: st.field_uses,
         ts_exports: Vec::new(),
         abi_names: Vec::new(),
-        results: std::collections::HashMap::new(),
+        results: std::sync::Arc::new(std::collections::HashMap::new()),
         import_bindings: st.imports,
         exports: st.exports,
     }

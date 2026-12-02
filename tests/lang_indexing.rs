@@ -270,3 +270,16 @@ fn go_root_module_subpackages_get_package_nodes() {
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
     assert_eq!(v["ok"], true, "validate must pass on a root go module: {v}");
 }
+
+#[test]
+fn go_shared_results_are_shared_not_cloned_per_file() {
+    let mut shared: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    shared.insert("foo.go::Bar".to_string(), vec!["x".to_string()]);
+    let shared = std::sync::Arc::new(shared);
+    let src = b"package foo\n\nfunc Bar() (x int) { return 1 }\n";
+    let pf = carto::goparse::parse_go_shared("foo.go", src, &shared);
+    assert!(
+        std::sync::Arc::ptr_eq(&pf.results, &shared),
+        "ParsedFile.results must share the Arc, not deep-clone the shared map per file"
+    );
+}

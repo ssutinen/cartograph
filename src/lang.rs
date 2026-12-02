@@ -128,14 +128,17 @@ pub fn parse_all_cached(
     for f in go {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
         let pf = cached_parse(cache, f, &src, &|| goparse::parse_go(f, &src));
-        shared_results.extend(pf.results.clone());
+        for (k, v) in pf.results.iter() {
+            shared_results.insert(k.clone(), v.clone());
+        }
         parsed.insert(f.clone(), pf);
         lang_of.insert(f.clone(), "go".to_string());
     }
     if !shared_results.is_empty() {
+        let shared = std::sync::Arc::new(shared_results);
         for f in go {
             let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
-            parsed.insert(f.clone(), goparse::parse_go_shared(f, &src, &shared_results));
+            parsed.insert(f.clone(), goparse::parse_go_shared(f, &src, &shared));
         }
     }
     for f in ts {

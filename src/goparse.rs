@@ -30,10 +30,10 @@ struct State<'a> {
 }
 
 pub fn parse_go(path: &str, src: &[u8]) -> ParsedFile {
-    parse_go_shared(path, src, &HashMap::new())
+    parse_go_shared(path, src, &std::sync::Arc::new(HashMap::new()))
 }
 
-pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, Vec<String>>) -> ParsedFile {
+pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &std::sync::Arc<HashMap<String, Vec<String>>>) -> ParsedFile {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_go::LANGUAGE.into())
@@ -53,7 +53,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         structs: HashMap::new(),
         field_refs: HashMap::new(),
         field_uses: Vec::new(),
-        results: shared_results.clone(),
+        results: (**shared_results).clone(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -72,7 +72,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         field_uses: st.field_uses,
         ts_exports: Vec::new(),
         abi_names: Vec::new(),
-        results: st.results,
+        results: shared_results.clone(),
         import_bindings: Vec::new(),
         exports: Vec::new(),
     }
