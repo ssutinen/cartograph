@@ -60,6 +60,8 @@ pub struct BindingCfg {
     pub tool: String,
     #[serde(default)]
     pub out: String,
+    #[serde(default)]
+    pub recipe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +70,10 @@ pub struct GeneratedCfg {
     pub recipe: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
+    pub fast_recipe: Option<String>,
+    #[serde(default)]
+    pub fast_when: Vec<String>,
 }
 
 pub fn supports(cfg: &CartoConfig, language: &str) -> bool {
@@ -140,6 +146,15 @@ ignore = [\"dist\", \"coverage\"]
 # [[generated]]
 # path = \"assemblies\"
 # recipe = \"just:caps\"
+# fast_recipe = \"just:caps-fast\"          # cheaper recipe for `carto plan` when only fast_when paths changed
+# fast_when = [\"crates/cap-abi/*\", \"crates/cap-*/*\"]
+
+# Generated bindings bridged to their source (ts-rs or any generator):
+# types deriving the tool get `generates` edges into `out`; `recipe` reruns the generator.
+# [[bindings]]
+# tool = \"ts-rs\"
+# out = \"web/src/types\"
+# recipe = \"just:types\"
 "
     )
 }
