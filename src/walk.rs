@@ -53,6 +53,9 @@ pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
         }
         let dir = root.join(&b.out);
         if !dir.is_dir() {
+            if dir.is_file() {
+                paths.push(b.out.clone());
+            }
             continue;
         }
         let w2 = ignore::WalkBuilder::new(&dir).standard_filters(false).build();

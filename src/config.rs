@@ -155,6 +155,13 @@ ignore = [\"dist\", \"coverage\"]
 # tool = \"ts-rs\"
 # out = \"web/src/types\"
 # recipe = \"just:types\"
+
+# A generated Go client: Rust types whose schema names reach it get
+# `generates` edges into `out` (file or dir; force-indexed even when gitignored).
+# [[bindings]]
+# tool = \"go\"
+# out = \"server/ops/ops.go\"
+# recipe = \"just:caps\"
 "
     )
 }

@@ -275,6 +275,58 @@ pub fn add_binding_edges(
             }
         }
     }
+    for b in bindings {
+        if b.tool != "go" || b.out.is_empty() {
+            continue;
+        }
+        let out = b.out.trim_end_matches('/');
+        let mut go_types: HashMap<String, String> = HashMap::new();
+        for (id, _) in g.nodes.iter() {
+            if let Some(rest) = id.strip_prefix(&format!("symbol:{out}::")) {
+                if !rest.contains("::") {
+                    go_types.insert(rest.to_string(), id.clone());
+                }
+            }
+        }
+        if go_types.is_empty() {
+            continue;
+        }
+        for (f, pf) in parsed {
+            if !f.ends_with(".rs") || f.contains("/tests/") {
+                continue;
+            }
+            let cap_prefix = g
+                .nodes
+                .get(&format!("file:{f}"))
+                .and_then(|n| n.package.clone())
+                .and_then(|p| p.strip_prefix("package:cap-").map(|s| s.to_string()))
+                .map(|s| {
+                    let mut c = s.chars();
+                    c.next().map(|f0| f0.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+                })
+                .unwrap_or_default();
+            for tn in pf.structs.keys() {
+                let src_id = format!("symbol:{f}::{tn}");
+                if !g.nodes.contains_key(&src_id) {
+                    continue;
+                }
+                let mut candidates: Vec<(String, bool)> = vec![(tn.clone(), false)];
+                if !cap_prefix.is_empty() {
+                    candidates.push((format!("{cap_prefix}{tn}"), true));
+                }
+                for (go_name, prefixed) in candidates {
+                    if let Some(go_id) = go_types.get(&go_name) {
+                        let reason = if prefixed {
+                            "go-schema-name-match (capability-prefixed)"
+                        } else {
+                            "go-schema-name-match"
+                        };
+                        g.add_edge(&src_id, go_id, EDGE_GENERATES, CONF_INFERRED, Some(reason));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn collect_rel(base: &Path, p: &Path, out: &mut Vec<String>) {

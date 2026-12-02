@@ -146,6 +146,13 @@ aliases = ["caps/"]             # source mentions of these strings -> loads edge
 # out = "web/src/types"
 # recipe = "just:types"
 
+# A generated Go client (e.g. gen-manifest's typed ops client): Rust types whose
+# schema names reach the client get `generates` edges into `out` (a file or a dir).
+# [[bindings]]
+# tool = "go"
+# out = "server/ops/ops.go"
+# recipe = "just:caps"
+
 # Local trace evidence (v0.5). Empty runners = no adapters configured; the tool stays silent.
 # [trace]
 # runners = ["rust-test"]
@@ -154,7 +161,43 @@ aliases = ["caps/"]             # source mentions of these strings -> loads edge
 
 ## Pilot: CTRAN-Sutinen/wasm-transit
 
-v0.1 numbers on the pilot (316 Rust files, 48 crates, release build, laptop-class sandbox):
+### Generated bindings (`[[bindings]]`)
+
+Two tools, one edge type: `generates` (Rust type → generated binding).
+
+- **`tool = "ts-rs"`** — types marked `#[derive(TsRpc...)]`/`ts(export)` link to the
+  TS file ts-rs writes at `{out}/{module}{Type}.ts` (and field-level
+  `symbol:...::{Type}::{field}` nodes when both sides exist). These edges are
+  `certain`: the `ts(export)` marker is an explicit derivation.
+- **`tool = "go"`** — for schema-generated Go clients (e.g. wasm-transit's
+  `gen-manifest --ops`, which writes `server/ops/ops.go` from each capability's
+  `ops.schema.json`). Rust types in non-test sources link to the Go type of the
+  same name in `out`, or `{Capability}{Type}` when the generator
+  capability-prefixes colliding names (the prefix comes from the Rust package:
+  `cap-authz` → `Authz`). These edges are `inferred` with
+  `reason: "go-schema-name-match"` — the match is a naming convention, not a
+  marker, so a same-named Rust type that did not feed the schema also links.
+  Test files are skipped.
+
+`out` may be a directory (ts-rs) or a single file (the Go client). Either way the
+  path is force-included in indexing even when it is gitignored (generated
+  output usually is) — without a `[[bindings]]` entry, a gitignored generated
+  client is invisible to the graph.
+
+`recipe` is what makes `carto plan` answer: when a Rust source changes, the
+  plan's `regenerate` section names the recipe
+  (`"a Rust source changed; regenerate bindings via <tool> into <out>"`).
+
+Walk the bridge either way:
+
+```
+carto query deps symbol:server/ops/ops.go::MigrationNote --in --type generates
+# -> symbol:crates/cap-migrate/src/lib.rs::MigrationNote, ...
+carto query impact symbol:crates/cap-migrate/src/lib.rs::MigrationNote --out
+# the Go client is in the blast radius of the Rust type
+```
+
+### v0.1 numbers on the pilot (316 Rust files, 48 crates, release build, laptop-class sandbox):
 
 - `carto index`: ~6 s (budget: < 30 s for a 400-file repo), byte-identical across runs
 - `carto query impact ...`: ~60 ms (budget: < 300 ms)
@@ -179,7 +222,7 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | **this** (in the bundle: impact rings + dimming, saved views in localStorage, subgraph highlight + dead-weight list) |
 | v0.5 | Local evidence layer: trace event schema, `carto trace record/merge/forget` + cargo-test adapter, `observed.db`, `query observed`/`drift`/`coverage --observed` | shipped |
 | v0.6 | Change planner: trustworthy call edges, brief `deps`/`impact`, staleness + `index --changed`, field `constructs`/`reads`, `[[bindings]]` `generates`, `dupes --protocol`, `carto plan`, `trace run cargo-test`, semantic-only blast radius | shipped |
-| v0.7 | Signal-quality pass: honest file cycles (no intra-crate artifacts), doc-free traces, coverage of macro-generated crate entries, precise doc references + title search, ranked/capped plan docs, dev-deps excluded from drift, fixed `dupes --protocol` JSONL | **this** |
+| v0.7 | Signal-quality pass: honest file cycles (no intra-crate artifacts), doc-free traces, coverage of macro-generated crate entries, precise doc references + title search, ranked/capped plan docs, dev-deps excluded from drift, fixed `dupes --protocol` JSONL, `[[bindings]]` Go client support (schema-name `generates` edges, gitignored-out force-include) | **this** |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
 | v2 | History mode, diff-based impact, MCP server over the query core | |
 | v3 | Incremental indexing, Mermaid/dot export, agent-facing AGENTS.md generation | |

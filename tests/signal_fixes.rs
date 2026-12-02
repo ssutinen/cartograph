@@ -358,3 +358,42 @@ fn dupes_protocol_jsonl_lines_are_never_null() {
         );
     }
 }
+
+#[test]
+fn go_bindings_bridge_generated_types_and_force_include_gitignored_out() {
+    let dir = write_fixture(
+        "gobind",
+        &[
+            (".gitignore", "/.carto\nserver/ops/ops.go\n"),
+            (".carto.toml", "languages = [\"rust\", \"go\"]\n\n[repo]\nname = \"gobind\"\n\n[[bindings]]\ntool = \"go\"\nout = \"server/ops/ops.go\"\nrecipe = \"just:caps\"\n"),
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/cap-demo\"]\n"),
+            ("crates/cap-demo/Cargo.toml", "[package]\nname = \"cap-demo\"\n"),
+            ("crates/cap-demo/src/lib.rs", "pub struct Held {\n    pub version: String,\n}\npub fn run() -> u8 { 0 }\n"),
+            ("go.mod", "module gobind\n\ngo 1.22\n"),
+            ("server/ops/ops.go", "package ops\n\ntype Held struct {\n\tVersion string\n}\n"),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(
+        &graph,
+        &[
+            "deps",
+            "symbol:server/ops/ops.go::Held",
+            "--in",
+            "--type",
+            "generates",
+            "--json",
+        ],
+    );
+    let v = json_out(&o);
+    let edges = v["edges"].as_array().unwrap();
+    let froms: Vec<&str> = edges.iter().map(|e| e["from"].as_str().unwrap()).collect();
+    assert!(
+        froms.contains(&"symbol:crates/cap-demo/src/lib.rs::Held"),
+        "go binding must bridge the Rust type to the generated Go type: {froms:?}"
+    );
+    let o = query(&graph, &["node", "file:server/ops/ops.go", "--json"]);
+    let v = json_out(&o);
+    assert!(v.get("node").is_some() || v.get("id").is_some(), "gitignored binding out must be indexed");
+}
