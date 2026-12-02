@@ -166,7 +166,7 @@ pub fn grep(
     })
 }
 
-pub fn source(db: &Connection, id: &str, sources: &std::path::Path) -> Result<Resp, String> {
+pub fn source(db: &Connection, id: &str, sources: &std::path::Path, head: Option<usize>) -> Result<Resp, String> {
     require(db, id)?;
     let v = node_doc(db, id)?.expect("node exists");
     let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or_default().to_string();
@@ -192,6 +192,14 @@ pub fn source(db: &Connection, id: &str, sources: &std::path::Path) -> Result<Re
         }
         _ => text,
     };
+    let (body, truncated) = match head {
+        Some(n) => {
+            let lines: Vec<&str> = body.lines().collect();
+            let cut = lines.len().min(n);
+            (lines[..cut].join("\n"), cut < lines.len())
+        }
+        None => (body, false),
+    };
     let out = json!({
         "id": id,
         "kind": v.get("kind").cloned().unwrap_or(Value::Null),
@@ -199,6 +207,7 @@ pub fn source(db: &Connection, id: &str, sources: &std::path::Path) -> Result<Re
         "span": span,
         "loc": v.get("loc").cloned().unwrap_or(Value::Null),
         "bytes": body.len(),
+        "truncated": truncated,
         "text": body,
     });
     Ok(Resp::one(out))

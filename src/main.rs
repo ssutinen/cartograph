@@ -324,7 +324,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     .unwrap_or_else(|| PathBuf::from(".carto/observed.db"))
             });
             let resp = match &args.verb {
-                query::Verb::Source { id } => query::source(&db, id, &sources)?,
+                query::Verb::Source { id, head } => query::source(&db, id, &sources, *head)?,
                 query::Verb::Grep { pattern, path, limit } => {
                     query::grep(&sources, pattern, path.as_deref(), *limit)?
                 }
@@ -436,17 +436,31 @@ fn run(cli: Cli) -> Result<u8, String> {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
                 print_line(&serde_json::to_string_pretty(&doc).unwrap());
             } else {
-                let brief_fields: Option<&Vec<String>> = match &args.verb {
-                    query::Verb::Deps { full, fields, .. } | query::Verb::Impact { full, fields, .. } if !*full => {
-                        Some(fields)
-                    }
-                    _ => None,
-                };
                 for item in &resp.items {
-                    match brief_fields {
-                        Some(fields) => print_line(&brief_line(item, fields)),
-                        None => print_line(&serde_json::to_string(item).unwrap()),
-                    }
+                    let line = match &args.verb {
+                        query::Verb::Deps { full, fields, .. } | query::Verb::Impact { full, fields, .. } if !*full => {
+                            brief_line(item, fields)
+                        }
+                        query::Verb::List { full, .. } if !*full => item["id"].as_str().unwrap_or_default().to_string(),
+                        query::Verb::Search { full, .. } if !*full => serde_json::to_string(&json!({
+                            "id": item["id"], "score": item["score"],
+                        }))
+                        .unwrap(),
+                        query::Verb::Hotspots { .. } => serde_json::to_string(&json!({
+                            "id": item["id"], "score": item["score"],
+                        }))
+                        .unwrap(),
+                        query::Verb::Smells { .. } => serde_json::to_string(&json!({
+                            "id": item["id"], "smell": item["smell"], "loc": item["loc"], "complexity": item["complexity"],
+                        }))
+                        .unwrap(),
+                        query::Verb::Dupes { .. } => serde_json::to_string(&json!({
+                            "a": item["a"], "b": item["b"], "similarity": item["similarity"],
+                        }))
+                        .unwrap(),
+                        _ => serde_json::to_string(item).unwrap(),
+                    };
+                    print_line(&line);
                 }
             }
             Ok(0)

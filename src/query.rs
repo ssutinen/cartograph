@@ -45,6 +45,8 @@ pub enum Verb {
         kind: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long)]
+        full: bool,
     },
     Impact {
         id: String,
@@ -86,7 +88,11 @@ pub enum Verb {
         #[arg(long)]
         include_ambiguous: bool,
     },
-    Source { id: String },
+    Source {
+        id: String,
+        #[arg(long)]
+        head: Option<usize>,
+    },
     Grep {
         pattern: String,
         #[arg(long)]
@@ -101,6 +107,8 @@ pub enum Verb {
         package: Option<String>,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        #[arg(long)]
+        full: bool,
     },
     Coverage {
         id: String,
@@ -185,7 +193,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
             };
             traverse::deps(db, id, dir, types, *depth, *external, *include_ambiguous)
         }
-        Verb::Search { term, kind, limit } => simple::search(db, term, kind.as_deref(), *limit),
+        Verb::Search { term, kind, limit, .. } => simple::search(db, term, kind.as_deref(), *limit),
         Verb::Impact { id, types, direction, include_ambiguous, .. } => {
             traverse::impact(db, id, types, direction, *include_ambiguous)
         }
@@ -195,7 +203,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
             traverse::trace(db, a, b, *max_paths, types, *include_ambiguous)
         }
         Verb::Subgraph { id, types, include_ambiguous } => traverse::subgraph(db, id, types, *include_ambiguous),
-        Verb::List { kind, package, limit } => simple::list(db, kind.as_deref(), package.as_deref(), *limit),
+        Verb::List { kind, package, limit, .. } => simple::list(db, kind.as_deref(), package.as_deref(), *limit),
         Verb::Coverage { id, observed, include_ambiguous } => {
             if *observed {
                 Err("coverage --observed needs the observed db; handled by the CLI layer".to_string())
