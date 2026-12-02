@@ -60,11 +60,11 @@ fn nested_mod_rs_modules_form_a_forest() {
         assert_eq!(o.status.code(), Some(0), "module node {mid} must exist: {}", String::from_utf8_lossy(&o.stdout));
     }
 
-    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner.rs", "--in", "--type", "contains"]);
+    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner.rs", "--in", "--type", "contains", "--full"]);
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("\"from\":\"module:crates/app/src/outer/mod.rs::inner\""), "inner.rs contained by its module: {text}");
 
-    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner/deep.rs", "--in", "--type", "contains"]);
+    let o = query(&graph, &["deps", "file:crates/app/src/outer/inner/deep.rs", "--in", "--type", "contains", "--full"]);
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("\"from\":\"module:crates/app/src/outer/inner.rs::deep\""), "deep.rs contained by its module: {text}");
 
@@ -126,7 +126,7 @@ fn macro_wrapped_mods_and_items_are_indexed() {
         assert_eq!(o.status.code(), Some(0), "macro-wrapped item {mid} must be a node: {}", String::from_utf8_lossy(&o.stdout));
     }
 
-    let o = query(&graph, &["deps", "file:crates/app/src/outer/mod.rs", "--in", "--type", "contains"]);
+    let o = query(&graph, &["deps", "file:crates/app/src/outer/mod.rs", "--in", "--type", "contains", "--full"]);
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(text.contains("\"from\":\"module:crates/app/src/lib.rs::outer\""), "outer/mod.rs contained by macro-declared module: {text}");
 

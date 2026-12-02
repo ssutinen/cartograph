@@ -1,5 +1,5 @@
 use crate::lang::{qual, text};
-use crate::rustparse::{CallSite, ParsedFile, Symbol, UsePath};
+use crate::rustparse::{CallSite, FieldUse, ParsedFile, Symbol, UsePath};
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
@@ -25,6 +25,7 @@ struct State<'a> {
     calls: Vec<CallSite>,
     structs: HashMap<String, HashMap<String, String>>,
     field_refs: HashMap<String, Vec<String>>,
+    field_uses: Vec<FieldUse>,
     results: HashMap<String, Vec<String>>,
 }
 
@@ -51,6 +52,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         calls: Vec::new(),
         structs: HashMap::new(),
         field_refs: HashMap::new(),
+        field_uses: Vec::new(),
         results: shared_results.clone(),
     };
     visit(root, &mut st);
@@ -67,6 +69,9 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         path_refs: Vec::new(),
         structs: st.structs,
         field_refs: st.field_refs,
+        field_uses: st.field_uses,
+        ts_exports: Vec::new(),
+        abi_names: Vec::new(),
         results: st.results,
         import_bindings: Vec::new(),
     }
@@ -492,8 +497,39 @@ fn visit(node: Node, st: &mut State) {
                             self_ty,
                             base_ty,
                             reason: None,
+                            local_bound: false,
                         });
                     }
+                }
+            }
+        }
+        "composite_literal" => {
+            let caller = st.caller.last().cloned().unwrap_or_default();
+            if let Some(t) = node.child_by_field_name("type") {
+                let tn = text(t, st.src);
+                let tn = tn.rsplit('.').next().unwrap_or(&tn).to_string();
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    for ch in body.children(&mut c) {
+                        collect_literal_fields(ch, st.src, &tn, &caller, &mut st.field_uses);
+                    }
+                }
+            }
+        }
+        "selector_expression" => {
+            let is_call_fn = node
+                .parent()
+                .map(|p| p.kind() == "call_expression" && p.child_by_field_name("function").map(|f| f == node).unwrap_or(false))
+                .unwrap_or(false);
+            if !is_call_fn {
+                if let Some(f) = node.child_by_field_name("field") {
+                    let caller = st.caller.last().cloned().unwrap_or_default();
+                    st.field_uses.push(FieldUse {
+                        caller,
+                        type_name: String::new(),
+                        field: text(f, st.src),
+                        write: false,
+                    });
                 }
             }
         }
@@ -502,5 +538,27 @@ fn visit(node: Node, st: &mut State) {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         visit(ch, st);
+    }
+}
+
+fn collect_literal_fields(node: Node, src: &[u8], tn: &str, caller: &str, out: &mut Vec<FieldUse>) {
+    match node.kind() {
+        "literal_value" | "element_list" => {
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                collect_literal_fields(ch, src, tn, caller, out);
+            }
+        }
+        "keyed_element" => {
+            if let Some(k) = node.child_by_field_name("key") {
+                out.push(FieldUse {
+                    caller: caller.to_string(),
+                    type_name: tn.to_string(),
+                    field: text(k, src),
+                    write: true,
+                });
+            }
+        }
+        _ => {}
     }
 }

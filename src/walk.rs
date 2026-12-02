@@ -47,6 +47,28 @@ pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
     };
     let walker = ignore::WalkBuilder::new(root).standard_filters(true).build();
     let mut paths: Vec<String> = Vec::new();
+    for b in &cfg.bindings {
+        if b.out.is_empty() {
+            continue;
+        }
+        let dir = root.join(&b.out);
+        if !dir.is_dir() {
+            continue;
+        }
+        let w2 = ignore::WalkBuilder::new(&dir).standard_filters(false).build();
+        for entry in w2 {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if entry.file_type().map(|f| f.is_file()).unwrap_or(false) {
+                let p = entry.into_path();
+                if let Ok(rel) = p.strip_prefix(root) {
+                    paths.push(crate::model::path_to_string(rel));
+                }
+            }
+        }
+    }
     for entry in walker {
         let entry = entry.map_err(|e| format!("walk {}: {e}", root.display()))?;
         let ft = match entry.file_type() {
@@ -61,6 +83,7 @@ pub fn discover(root: &Path, cfg: &CartoConfig) -> Result<Discovered, String> {
         paths.push(rel);
     }
     paths.sort();
+    paths.dedup();
     for rel in paths {
         if is_ignored(&rel, cfg) {
             continue;

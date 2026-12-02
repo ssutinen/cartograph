@@ -41,6 +41,9 @@ pub const EDGE_GENERATED_BY: &str = "generated_by";
 pub const EDGE_HOSTS: &str = "hosts";
 pub const EDGE_IMPLEMENTS: &str = "implements";
 pub const EDGE_LOADS: &str = "loads";
+pub const EDGE_CONSTRUCTS: &str = "constructs";
+pub const EDGE_READS: &str = "reads";
+pub const EDGE_GENERATES: &str = "generates";
 
 pub const CONF_CERTAIN: &str = "certain";
 pub const CONF_INFERRED: &str = "inferred";
@@ -274,6 +277,10 @@ impl Graph {
     }
 
     pub fn to_db(&self, path: &std::path::Path) -> Result<(), String> {
+        self.to_db_opts(path, true)
+    }
+
+    pub fn to_db_opts(&self, path: &std::path::Path, vacuum: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
@@ -359,7 +366,9 @@ impl Graph {
             drop(ins_edge);
             tx.commit().map_err(|e| e.to_string())?;
         }
-        conn.execute_batch("VACUUM;").map_err(|e| format!("vacuum: {e}"))?;
+        if vacuum {
+            conn.execute_batch("VACUUM;").map_err(|e| format!("vacuum: {e}"))?;
+        }
         Ok(())
     }
 
@@ -432,34 +441,38 @@ impl Graph {
                 members.entry(p.clone()).or_default().push(n.id.clone());
             }
         }
+        let mut children: HashMap<&str, usize> = HashMap::new();
+        let mut fan_in: HashMap<&str, usize> = HashMap::new();
+        let mut fan_out: HashMap<&str, usize> = HashMap::new();
+        for e in &self.edges {
+            if e.kind == EDGE_CONTAINS {
+                *children.entry(e.from.as_str()).or_default() += 1;
+            }
+            *fan_in.entry(e.to.as_str()).or_default() += 1;
+            *fan_out.entry(e.from.as_str()).or_default() += 1;
+        }
         for n in self.nodes.values_mut() {
-            let children = self
-                .edges
-                .iter()
-                .filter(|e| e.kind == EDGE_CONTAINS && e.from == n.id)
-                .count();
-            let fan_in = self.edges.iter().filter(|e| e.to == n.id).count();
-            let fan_out = self.edges.iter().filter(|e| e.from == n.id).count();
             n.summary = Some(NodeSummary {
-                children,
-                fan_in,
-                fan_out,
+                children: children.get(n.id.as_str()).copied().unwrap_or(0),
+                fan_in: fan_in.get(n.id.as_str()).copied().unwrap_or(0),
+                fan_out: fan_out.get(n.id.as_str()).copied().unwrap_or(0),
             });
         }
         for (pkg, mem) in &members {
             let mem_set: HashSet<&String> = mem.iter().collect();
-            let edge_count = self
-                .edges
-                .iter()
-                .filter(|e| mem_set.contains(&e.from) && mem_set.contains(&e.to))
-                .count();
+            let mut edge_count = 0usize;
             let mut fan_in: BTreeMap<String, usize> = BTreeMap::new();
             let mut fan_out: BTreeMap<String, usize> = BTreeMap::new();
             for e in &self.edges {
-                if mem_set.contains(&e.to) {
+                let in_from = mem_set.contains(&e.from);
+                let in_to = mem_set.contains(&e.to);
+                if in_from && in_to {
+                    edge_count += 1;
+                }
+                if in_to {
                     *fan_in.entry(e.to.clone()).or_default() += 1;
                 }
-                if mem_set.contains(&e.from) {
+                if in_from {
                     *fan_out.entry(e.from.clone()).or_default() += 1;
                 }
             }

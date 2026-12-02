@@ -12,7 +12,7 @@ const BRANCH_KINDS: &[&str] = &[
 const BINARY_KIND: &str = "binary_operator";
 const SIG_STOP: &[char] = &['{', ';', '='];
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParsedFile {
     pub path: String,
     pub loc: u64,
@@ -26,11 +26,14 @@ pub struct ParsedFile {
     pub path_refs: Vec<Vec<String>>,
     pub structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     pub field_refs: std::collections::HashMap<String, Vec<String>>,
+    pub field_uses: Vec<FieldUse>,
+    pub ts_exports: Vec<(String, String)>,
+    pub abi_names: Vec<String>,
     pub results: std::collections::HashMap<String, Vec<String>>,
     pub import_bindings: Vec<ImportBinding>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportBinding {
     pub local: String,
     pub imported: Option<String>,
@@ -38,7 +41,7 @@ pub struct ImportBinding {
     pub source: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub qual: String,
     pub name: String,
@@ -50,9 +53,11 @@ pub struct Symbol {
     pub is_test: bool,
     pub in_impl: bool,
     pub parent: String,
+    pub is_pub: bool,
+    pub in_cfg_test: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModuleDecl {
     pub qual: String,
     pub name: String,
@@ -62,7 +67,7 @@ pub struct ModuleDecl {
     pub loc: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct UsePath {
     pub segments: Vec<String>,
     pub wildcard: bool,
@@ -70,7 +75,15 @@ pub struct UsePath {
     pub raw: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct FieldUse {
+    pub caller: String,
+    pub type_name: String,
+    pub field: String,
+    pub write: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CallSite {
     pub caller: String,
     pub callee: String,
@@ -81,6 +94,7 @@ pub struct CallSite {
     pub self_ty: String,
     pub base_ty: String,
     pub reason: Option<String>,
+    pub local_bound: bool,
 }
 
 struct State<'a> {
@@ -89,6 +103,12 @@ struct State<'a> {
     in_impl: Vec<bool>,
     caller: Vec<String>,
     pending_attrs: Vec<String>,
+    cfg_test: Vec<bool>,
+    locals: Vec<std::collections::HashSet<String>>,
+    structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    field_uses: Vec<FieldUse>,
+    ts_exports: Vec<(String, String)>,
+    abi_names: Vec<String>,
     symbols: Vec<Symbol>,
     modules: Vec<ModuleDecl>,
     uses: Vec<UsePath>,
@@ -110,6 +130,12 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         in_impl: Vec::new(),
         caller: Vec::new(),
         pending_attrs: Vec::new(),
+        cfg_test: Vec::new(),
+        locals: Vec::new(),
+        structs: std::collections::HashMap::new(),
+        field_uses: Vec::new(),
+        ts_exports: Vec::new(),
+        abi_names: Vec::new(),
         symbols: Vec::new(),
         modules: Vec::new(),
         uses: Vec::new(),
@@ -118,6 +144,7 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         path_refs: Vec::new(),
     };
     visit(root, &mut st);
+    collect_abi_names(src, &mut st.abi_names);
     collect_path_refs(root, src, &mut st.path_refs);
     let complexity = 1 + count_complexity(root, src);
     ParsedFile {
@@ -131,10 +158,56 @@ pub fn parse_file(path: &str, src: &[u8]) -> ParsedFile {
         pub_uses: st.pub_uses,
         calls: st.calls,
         path_refs: st.path_refs,
-        structs: std::collections::HashMap::new(),
+        structs: st.structs,
         field_refs: std::collections::HashMap::new(),
+        field_uses: st.field_uses,
+        ts_exports: st.ts_exports,
+        abi_names: st.abi_names,
         results: std::collections::HashMap::new(),
         import_bindings: Vec::new(),
+    }
+}
+
+fn collect_abi_names(src: &[u8], out: &mut Vec<String>) {
+    let text = String::from_utf8_lossy(src);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        if &bytes[i..i + 6] == b"extern" && !bytes[i + 6].is_ascii_alphanumeric() {
+            let mut j = i + 6;
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k] != b'"' {
+                    k += 1;
+                }
+                let abi = &text[j + 1..k];
+                if abi.eq_ignore_ascii_case("c") {
+                    let mut m = k + 1;
+                    while m < bytes.len() && (bytes[m] as char).is_whitespace() {
+                        m += 1;
+                    }
+                    if text[m..].starts_with("fn") {
+                        let mut n = m + 2;
+                        while n < bytes.len() && (bytes[n] as char).is_whitespace() {
+                            n += 1;
+                        }
+                        let mut e = n;
+                        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+                            e += 1;
+                        }
+                        if e > n && !out.contains(&text[n..e].to_string()) {
+                            out.push(text[n..e].to_string());
+                        }
+                    }
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
 }
 
@@ -283,8 +356,39 @@ fn parse_use(node: Node, base: Vec<String>, out: &mut Vec<UsePath>, src: &[u8]) 
     }
 }
 
+fn attr_export_to(attrs: &[String]) -> String {
+    for a in attrs {
+        if let Some(i) = a.find("export_to") {
+            let rest = &a[i..];
+            if let Some(q1) = rest.find('"') {
+                if let Some(q2) = rest[q1 + 1..].find('"') {
+                    return rest[q1 + 1..q1 + 1 + q2].to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn attr_cfg_test(attrs: &[String]) -> bool {
+    attrs
+        .iter()
+        .any(|a| attr_name_of(a) == "cfg" && a.contains("test"))
+}
+
+fn node_is_pub(node: Node, src: &[u8]) -> bool {
+    node.children(&mut node.walk())
+        .any(|c| c.kind() == "visibility_modifier" && text(c, src).trim() == "pub")
+}
+
 fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, is_test: bool) {
+    add_symbol_cfg(st, node, kind, name, is_test, &st.pending_attrs.clone())
+}
+
+fn add_symbol_cfg(st: &mut State, node: Node, kind: &str, name: String, is_test: bool, attrs: &[String]) {
     let in_impl = st.in_impl.last().copied().unwrap_or(false);
+    let is_pub = node_is_pub(node, st.src);
+    let in_cfg_test = st.cfg_test.iter().any(|b| *b) || attr_cfg_test(attrs);
     crate::lang::add_symbol(
         &mut st.symbols,
         &st.scope,
@@ -298,6 +402,9 @@ fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, is_test: boo
         BRANCH_KINDS,
         BINARY_KIND,
     );
+    let s = st.symbols.last_mut().unwrap();
+    s.is_pub = is_pub;
+    s.in_cfg_test = in_cfg_test;
 }
 
 fn visit(node: Node, st: &mut State) {
@@ -322,6 +429,12 @@ fn visit(node: Node, st: &mut State) {
                         in_impl: st.in_impl.clone(),
                         caller: st.caller.clone(),
                         pending_attrs: Vec::new(),
+                        cfg_test: st.cfg_test.clone(),
+                        locals: st.locals.clone(),
+                        structs: st.structs.clone(),
+                        field_uses: Vec::new(),
+                        ts_exports: Vec::new(),
+                        abi_names: Vec::new(),
                         symbols: Vec::new(),
                         modules: Vec::new(),
                         uses: Vec::new(),
@@ -346,6 +459,13 @@ fn visit(node: Node, st: &mut State) {
                         call.reason = Some("macro-body".to_string());
                         st.calls.push(call);
                     }
+                    for mut fu in sub.field_uses {
+                        fu.caller = st.caller.last().cloned().unwrap_or_default();
+                        st.field_uses.push(fu);
+                    }
+                    st.structs.extend(sub.structs);
+                    st.ts_exports.extend(sub.ts_exports);
+                    st.abi_names.extend(sub.abi_names);
                     st.path_refs.extend(sub.path_refs);
                 }
             }
@@ -374,6 +494,7 @@ fn visit(node: Node, st: &mut State) {
         "mod_item" => {
             let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             let path_attr = attrs.iter().find_map(|a| attr_path_value(a));
+            let mod_cfg_test = attr_cfg_test(&attrs);
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text(name_node, st.src);
                 let q = qual(&st.scope, &name);
@@ -389,6 +510,7 @@ fn visit(node: Node, st: &mut State) {
                 if inline {
                     st.scope.push(st.modules.last().unwrap().name.clone());
                     st.in_impl.push(false);
+                    st.cfg_test.push(mod_cfg_test);
                     if let Some(body) = node.child_by_field_name("body") {
                         let mut c = body.walk();
                         for ch in body.children(&mut c) {
@@ -397,6 +519,7 @@ fn visit(node: Node, st: &mut State) {
                     }
                     st.scope.pop();
                     st.in_impl.pop();
+                    st.cfg_test.pop();
                 }
             }
             return;
@@ -406,8 +529,12 @@ fn visit(node: Node, st: &mut State) {
             let is_test = attrs.iter().any(|a| attr_name_of(a) == "test");
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text(name_node, st.src);
+                let node_text = text(node, st.src);
+                if node_text.contains("extern") && node_text.contains("\"C\"") {
+                    st.abi_names.push(name.clone());
+                }
                 let q = qual(&st.scope, &name);
-                add_symbol(st, node, "fn", name, is_test);
+                add_symbol_cfg(st, node, "fn", name, is_test, &attrs);
                 st.caller.push(q);
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut c = body.walk();
@@ -420,14 +547,14 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "impl_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             let type_text = node
                 .child_by_field_name("type")
                 .map(|t| text(t, st.src))
                 .unwrap_or_default();
             let type_name = leading_ident(&type_text);
             if !type_name.is_empty() {
-                add_symbol(st, node, "impl", type_name.clone(), false);
+                add_symbol_cfg(st, node, "impl", type_name.clone(), false, &attrs);
                 st.scope.push(type_name);
                 st.in_impl.push(true);
                 if let Some(body) = node.child_by_field_name("body") {
@@ -443,24 +570,98 @@ fn visit(node: Node, st: &mut State) {
         }
         "struct_item" => {
             let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
-            let _ = attrs;
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "struct", text(n, st.src), false);
+                let tn = text(n, st.src);
+                add_symbol_cfg(st, node, "struct", tn.clone(), false, &attrs);
+                if attrs.iter().any(|a| a.contains("ts(export") || a.contains("ts (export")) {
+                    let sub = attr_export_to(&attrs);
+                    st.ts_exports.push((tn.clone(), sub));
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    let fields = st.structs.entry(tn).or_default();
+                    let mut c = body.walk();
+                    for ch in body.children(&mut c) {
+                        if ch.kind() == "field_declaration" {
+                            if let Some(fn_node) = ch.child_by_field_name("name") {
+                                let ty = ch
+                                    .child_by_field_name("type")
+                                    .map(|t| text(t, st.src))
+                                    .unwrap_or_default();
+                                fields.insert(text(fn_node, st.src), ty);
+                            }
+                        }
+                    }
+                }
             }
             return;
         }
+        "struct_expression" => {
+            let caller = st.caller.last().cloned().unwrap_or_default();
+            let p = node.named_child(0);
+            if let Some(p) = p {
+                let segs = collect_path(p, st.src);
+                let tn = segs.last().cloned().unwrap_or_default();
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    for ch in body.children(&mut c) {
+                        let names: Vec<String> = match ch.kind() {
+                            "field_initializer" | "shorthand_field_initializer" => ch
+                                .named_child(0)
+                                .map(|n| vec![text(n, st.src)])
+                                .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        for field in names {
+                            st.field_uses.push(FieldUse {
+                                caller: caller.clone(),
+                                type_name: tn.clone(),
+                                field,
+                                write: true,
+                            });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        "field_expression" => {
+            let is_call_fn = node
+                .parent()
+                .map(|p| {
+                    p.kind() == "call_expression"
+                        && p.child_by_field_name("function").map(|f| f == node).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !is_call_fn {
+                if let Some(f) = node.child_by_field_name("field") {
+                    let caller = st.caller.last().cloned().unwrap_or_default();
+                    st.field_uses.push(FieldUse {
+                        caller,
+                        type_name: String::new(),
+                        field: text(f, st.src),
+                        write: false,
+                    });
+                }
+            }
+        }
         "enum_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "enum", text(n, st.src), false);
+                let tn = text(n, st.src);
+                add_symbol_cfg(st, node, "enum", tn.clone(), false, &attrs);
+                if attrs.iter().any(|a| a.contains("ts(export") || a.contains("ts (export")) {
+                    let sub = attr_export_to(&attrs);
+                    st.ts_exports.push((tn, sub));
+                }
+
             }
             return;
         }
         "trait_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             if let Some(n) = node.child_by_field_name("name") {
                 let name = text(n, st.src);
-                add_symbol(st, node, "trait", name.clone(), false);
+                add_symbol_cfg(st, node, "trait", name.clone(), false, &attrs);
                 st.scope.push(name);
                 st.in_impl.push(false);
                 if let Some(body) = node.child_by_field_name("body") {
@@ -475,25 +676,54 @@ fn visit(node: Node, st: &mut State) {
             return;
         }
         "const_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "const", text(n, st.src), false);
+                add_symbol_cfg(st, node, "const", text(n, st.src), false, &attrs);
             }
             return;
         }
         "static_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "static", text(n, st.src), false);
+                add_symbol_cfg(st, node, "static", text(n, st.src), false, &attrs);
             }
             return;
         }
         "type_item" => {
-            st.pending_attrs.clear();
+            let attrs: Vec<String> = st.pending_attrs.drain(..).collect();
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "type", text(n, st.src), false);
+                add_symbol_cfg(st, node, "type", text(n, st.src), false, &attrs);
             }
             return;
+        }
+        "block" => {
+            st.locals.push(std::collections::HashSet::new());
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                visit(ch, st);
+            }
+            st.locals.pop();
+            return;
+        }
+        "let_declaration" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                let mut names: Vec<String> = Vec::new();
+                if pat.kind() == "identifier" {
+                    names.push(text(pat, st.src));
+                } else {
+                    let mut c = pat.walk();
+                    for ch in pat.children(&mut c) {
+                        if ch.kind() == "identifier" {
+                            names.push(text(ch, st.src));
+                        }
+                    }
+                }
+                if let Some(top) = st.locals.last_mut() {
+                    for n in names {
+                        top.insert(n);
+                    }
+                }
+            }
         }
         "call_expression" => {
             if let Some(f0) = node.child_by_field_name("function") {
@@ -522,6 +752,7 @@ fn visit(node: Node, st: &mut State) {
                 };
                 if !callee.is_empty() {
                     let caller = st.caller.last().cloned().unwrap_or_default();
+                    let local_bound = !method && st.locals.iter().any(|s| s.contains(&callee));
                     st.calls.push(CallSite {
                         caller,
                         callee,
@@ -532,6 +763,7 @@ fn visit(node: Node, st: &mut State) {
                         self_ty: String::new(),
                         base_ty: String::new(),
                         reason: None,
+                        local_bound,
                     });
                 }
             }
