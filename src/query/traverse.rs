@@ -140,6 +140,7 @@ pub(crate) fn trace(
     let neighbors = |cur: &str| -> Result<Vec<(String, String)>, String> {
         let mut v: Vec<(String, String)> = edge_rows_opts(db, cur, "both", types, include_ambiguous)?
             .into_iter()
+            .filter(|e| !(e.from.starts_with("doc:") || e.to.starts_with("doc:")))
             .map(|e| {
                 if e.from == cur {
                     (e.to, e.kind)
