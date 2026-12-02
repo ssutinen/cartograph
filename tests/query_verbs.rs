@@ -529,3 +529,45 @@ fn plan_lists_tests_regenerate_docs_copies_risk() {
     assert!(v["regenerate"].is_array());
     assert!(v["risk"].is_array());
 }
+
+#[test]
+fn plan_lists_tests_for_single_package_repo() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-plan-solo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"solo\"\n"),
+        ("Cargo.toml", "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "src/lib.rs",
+            "pub fn compute(x: u32) -> u32 {\n    x + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn computes() {\n        assert_eq!(super::compute(1), 2);\n    }\n}\n",
+        ),
+        (
+            "tests/it.rs",
+            "use solo::compute;\n#[test]\nfn integrates() {\n    assert_eq!(compute(2), 3);\n}\n",
+        ),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let mut cmd = carto();
+    cmd.args(["plan", "symbol:src/lib.rs::compute", "--root", dir.to_str().unwrap(), "--graph"])
+        .arg(dir.join(".carto/graph.db"))
+        .arg("--json");
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "plan: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let cmds: Vec<&str> = v["tests"].as_array().unwrap().iter().filter_map(|t| t["command"].as_str()).collect();
+    assert!(cmds.iter().any(|c| *c == "cargo test -p solo --test it"), "plan lists integration test target: {cmds:?}");
+    assert!(
+        cmds.iter().any(|c| *c == "cargo test -p solo tests::computes"),
+        "plan lists unit test: {cmds:?}"
+    );
+}
