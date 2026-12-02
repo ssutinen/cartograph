@@ -165,7 +165,7 @@ pub(crate) fn cochange(db: &Connection, min: u64, top: usize) -> Result<Resp, St
     })
 }
 
-pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize) -> Result<Resp, String> {
+pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize, include_ambiguous: bool) -> Result<Resp, String> {
     super::common::require(db, id)?;
     let mut suggestions: Vec<Value> = Vec::new();
 
@@ -213,7 +213,7 @@ pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize) -> Resul
         }
     }
 
-    let cov = crate::query::simple::coverage(db, id)?;
+    let cov = crate::query::simple::coverage(db, id, include_ambiguous)?;
     let cov_count = cov.doc.as_ref().and_then(|d| d.get("count")).and_then(|c| c.as_u64()).unwrap_or(0);
     if cov_count == 0 && (kind == "symbol" || kind == "test") {
         suggestions.push(json!({"kind": "no-coverage", "detail": "no tests reach this symbol (even transitively)", "severity": 50}));
@@ -223,7 +223,7 @@ pub fn suggest(db: &Connection, sources: &Path, id: &str, limit: usize) -> Resul
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let imp = crate::query::traverse::impact(db, id, &semantic, "in")?;
+    let imp = crate::query::traverse::impact(db, id, &semantic, "in", include_ambiguous)?;
     let impact_set: Vec<String> = imp
         .doc
         .as_ref()

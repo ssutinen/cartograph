@@ -12,7 +12,13 @@ pub(crate) fn meta_json<T: serde::de::DeserializeOwned>(db: &Connection, key: &s
     serde_json::from_str(&get_meta(db, key)?).map_err(|e| format!("meta {key}: {e}"))
 }
 
-pub(crate) fn edge_rows(db: &Connection, id: &str, dir: &str, types: &[String]) -> Result<Vec<Edge>, String> {
+pub(crate) fn edge_rows_opts(
+    db: &Connection,
+    id: &str,
+    dir: &str,
+    types: &[String],
+    include_ambiguous: bool,
+) -> Result<Vec<Edge>, String> {
     let mut sql = String::from("SELECT from_id, to_id, type, confidence, reason FROM edges WHERE ");
     match dir {
         "in" => sql.push_str("to_id=?1"),
@@ -23,6 +29,9 @@ pub(crate) fn edge_rows(db: &Connection, id: &str, dir: &str, types: &[String]) 
         sql.push_str(" AND type IN (");
         sql.push_str(&types.iter().map(|_| "?").collect::<Vec<_>>().join(","));
         sql.push(')');
+    }
+    if !include_ambiguous {
+        sql.push_str(" AND (reason IS NULL OR reason NOT LIKE '%ambiguous%')");
     }
     sql.push_str(" ORDER BY from_id, type, to_id");
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;

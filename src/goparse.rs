@@ -74,6 +74,7 @@ pub fn parse_go_shared(path: &str, src: &[u8], shared_results: &HashMap<String, 
         abi_names: Vec::new(),
         results: st.results,
         import_bindings: Vec::new(),
+        exports: Vec::new(),
     }
 }
 

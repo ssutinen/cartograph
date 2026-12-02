@@ -36,6 +36,8 @@ pub enum Verb {
         full: bool,
         #[arg(long, value_delimiter = ',')]
         fields: Vec<String>,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Search {
         term: String,
@@ -54,6 +56,8 @@ pub enum Verb {
         full: bool,
         #[arg(long, value_delimiter = ',')]
         fields: Vec<String>,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Cycles {
         #[arg(long, default_value_t = 2)]
@@ -72,11 +76,15 @@ pub enum Verb {
         max_paths: usize,
         #[arg(long = "type", value_delimiter = ',')]
         types: Vec<String>,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Subgraph {
         id: String,
         #[arg(long = "type", value_delimiter = ',')]
         types: Vec<String>,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Source { id: String },
     Grep {
@@ -98,6 +106,8 @@ pub enum Verb {
         id: String,
         #[arg(long)]
         observed: bool,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Observed { id: String },
     Drift {
@@ -140,6 +150,8 @@ pub enum Verb {
         id: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        include_ambiguous: bool,
     },
     Stats,
     Diff { a: PathBuf, b: PathBuf },
@@ -162,7 +174,7 @@ impl Resp {
 pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
     match verb {
         Verb::Node { id } => simple::node(db, id),
-        Verb::Deps { id, in_, out, both, types, depth, external, .. } => {
+        Verb::Deps { id, in_, out, both, types, depth, external, include_ambiguous, .. } => {
             let dir = if *both || (!in_ && !out) {
                 "both"
             } else if *in_ {
@@ -170,20 +182,24 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
             } else {
                 "out"
             };
-            traverse::deps(db, id, dir, types, *depth, *external)
+            traverse::deps(db, id, dir, types, *depth, *external, *include_ambiguous)
         }
         Verb::Search { term, kind, limit } => simple::search(db, term, kind.as_deref(), *limit),
-        Verb::Impact { id, types, direction, .. } => traverse::impact(db, id, types, direction),
+        Verb::Impact { id, types, direction, include_ambiguous, .. } => {
+            traverse::impact(db, id, types, direction, *include_ambiguous)
+        }
         Verb::Cycles { min, file } => simple::cycles(db, *min, *file),
         Verb::Hotspots { top } => simple::hotspots(db, *top),
-        Verb::Trace { a, b, max_paths, types } => traverse::trace(db, a, b, *max_paths, types),
-        Verb::Subgraph { id, types } => traverse::subgraph(db, id, types),
+        Verb::Trace { a, b, max_paths, types, include_ambiguous } => {
+            traverse::trace(db, a, b, *max_paths, types, *include_ambiguous)
+        }
+        Verb::Subgraph { id, types, include_ambiguous } => traverse::subgraph(db, id, types, *include_ambiguous),
         Verb::List { kind, package, limit } => simple::list(db, kind.as_deref(), package.as_deref(), *limit),
-        Verb::Coverage { id, observed } => {
+        Verb::Coverage { id, observed, include_ambiguous } => {
             if *observed {
                 Err("coverage --observed needs the observed db; handled by the CLI layer".to_string())
             } else {
-                simple::coverage(db, id)
+                simple::coverage(db, id, *include_ambiguous)
             }
         }
         Verb::Observed { .. } | Verb::Drift { .. } => {

@@ -236,10 +236,10 @@ pub(crate) fn hotspots(db: &Connection, top: usize) -> Result<Resp, String> {
     })
 }
 
-pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
+pub(crate) fn coverage(db: &Connection, id: &str, include_ambiguous: bool) -> Result<Resp, String> {
     require(db, id)?;
     let mut test_ids: BTreeSet<String> = BTreeSet::new();
-    for e in edge_rows(db, id, "in", &[EDGE_TESTS.to_string()])? {
+    for e in edge_rows_opts(db, id, "in", &[EDGE_TESTS.to_string()], include_ambiguous)? {
         test_ids.insert(e.from.clone());
     }
     let direct = test_ids.len();
@@ -248,7 +248,7 @@ pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for cur in &frontier {
-            for e in edge_rows(db, cur, "in", &[EDGE_CALLS.to_string()])? {
+            for e in edge_rows_opts(db, cur, "in", &[EDGE_CALLS.to_string()], include_ambiguous)? {
                 if reachable.insert(e.from.clone()) {
                     next.push(e.from);
                 }
@@ -257,10 +257,10 @@ pub(crate) fn coverage(db: &Connection, id: &str) -> Result<Resp, String> {
         frontier = next;
     }
     for r in &reachable {
-        for e in edge_rows(db, r, "in", &[EDGE_TESTS.to_string()])? {
+        for e in edge_rows_opts(db, r, "in", &[EDGE_TESTS.to_string()], include_ambiguous)? {
             test_ids.insert(e.from.clone());
         }
-        for e in edge_rows(db, r, "in", &[EDGE_CALLS.to_string()])? {
+        for e in edge_rows_opts(db, r, "in", &[EDGE_CALLS.to_string()], include_ambiguous)? {
             if e.from.starts_with("test:") {
                 test_ids.insert(e.from.clone());
             }

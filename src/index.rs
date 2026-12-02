@@ -623,7 +623,7 @@ fn map_files_to_packages(disc: &Discovered, pkg_dirs: &[(String, String)]) -> Ha
     file_pkg
 }
 
-pub const PARSE_CACHE_VERSION: u64 = 7;
+pub const PARSE_CACHE_VERSION: u64 = 8;
 
 fn cached_parse(cache: Option<&Path>, key: &str, src: &[u8], parse: impl FnOnce() -> ParsedFile) -> ParsedFile {
     let h = content_hash(src);
@@ -679,6 +679,7 @@ fn parse_sources(root: &Path, disc: &Discovered, cache: Option<&Path>) -> Result
             abi_names: v.abi_names.clone(),
             results: v.results.clone(),
             import_bindings: v.import_bindings.clone(),
+            exports: v.exports.clone(),
         });
     }
     Ok(ParsedSources {
@@ -764,6 +765,7 @@ fn resolve_modules(
         }
     }
     let mut raw_reexports: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut glob_reexports: Vec<(String, String, String)> = Vec::new();
     for (f, pf) in parsed {
         let (pkg, fmp) = file_modpath
             .get(f)
@@ -805,6 +807,15 @@ fn resolve_modules(
             if absolute.is_empty() {
                 continue;
             }
+            let key_prefix: String = fmp
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
+            if u.wildcard {
+                glob_reexports.push((pkg.clone(), key_prefix, absolute.join("::")));
+                continue;
+            }
             let exported = u.alias.clone().unwrap_or_else(|| absolute.last().unwrap().clone());
             let mut key_parts: Vec<String> =
                 fmp.split("::").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
@@ -840,6 +851,78 @@ fn resolve_modules(
                     }
                 }
             }
+        }
+    }
+    for _round in 0..16 {
+        let mut changed = false;
+        let globs = glob_reexports.clone();
+        for (pkg, prefix, mp) in &globs {
+            if let Some(f) = module_file.get(&(pkg.clone(), mp.clone())).cloned() {
+                if let Some(pf) = parsed.get(&f) {
+                    for s in &pf.symbols {
+                        if s.kind == "fn" && s.is_pub {
+                            let key = if prefix.is_empty() {
+                                s.name.clone()
+                            } else {
+                                format!("{prefix}::{}", s.name)
+                            };
+                            if !val_reexports.contains_key(&(pkg.clone(), key.clone())) {
+                                val_reexports.insert((pkg.clone(), key), (f.clone(), s.qual.clone()));
+                                changed = true;
+                            }
+                        }
+                    }
+                    for m in &pf.modules {
+                        if m.is_pub {
+                            let key = if prefix.is_empty() {
+                                m.name.clone()
+                            } else {
+                                format!("{prefix}::{}", m.name)
+                            };
+                            if !mod_reexports.contains_key(&(pkg.clone(), key.clone())) {
+                                mod_reexports.insert((pkg.clone(), key), format!("{mp}::{}", m.name));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mp_prefix = format!("{mp}::");
+            let chained_vals: Vec<((String, String), (String, String))> = val_reexports
+                .iter()
+                .filter(|((p, k), _)| *p == *pkg && k.starts_with(&mp_prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for ((p, k), v) in chained_vals {
+                let new_key = if prefix.is_empty() {
+                    k[mp_prefix.len()..].to_string()
+                } else {
+                    format!("{prefix}::{}", &k[mp_prefix.len()..])
+                };
+                if !val_reexports.contains_key(&(p.clone(), new_key.clone())) {
+                    val_reexports.insert((p, new_key), v);
+                    changed = true;
+                }
+            }
+            let chained_mods: Vec<((String, String), String)> = mod_reexports
+                .iter()
+                .filter(|((p, k), _)| *p == *pkg && k.starts_with(&mp_prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for ((p, k), v) in chained_mods {
+                let new_key = if prefix.is_empty() {
+                    k[mp_prefix.len()..].to_string()
+                } else {
+                    format!("{prefix}::{}", &k[mp_prefix.len()..])
+                };
+                if !mod_reexports.contains_key(&(p.clone(), new_key.clone())) {
+                    mod_reexports.insert((p, new_key), v);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     ModuleMaps {
@@ -1234,6 +1317,7 @@ fn link_lang_edges(
     }
     let (ts_name_imports, ts_ns_imports) =
         crate::lang::ts_import_binding_maps(&sources.lang, &ts_set, ts_aliases);
+    let ts_exports = crate::lang::ts_export_tables(&sources.lang, &ts_set, ts_aliases);
     crate::lang::emit_calls(
         g,
         &sources.lang,
@@ -1243,6 +1327,9 @@ fn link_lang_edges(
         ws_fn_names,
         &ts_name_imports,
         &ts_ns_imports,
+        &ts_exports,
+        &ts_set,
+        ts_aliases,
     )
 }
 

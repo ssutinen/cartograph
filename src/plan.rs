@@ -9,6 +9,7 @@ use std::process::Command;
 pub struct PlanArgs {
     pub ids: Vec<String>,
     pub diff: Option<String>,
+    pub include_ambiguous: bool,
 }
 
 pub fn run(
@@ -46,11 +47,11 @@ pub fn run(
         changed_ids.insert(id.clone());
     }
 
-    let tests = plan_tests(db, observed_db, &changed_ids)?;
+    let tests = plan_tests(db, observed_db, &changed_ids, args.include_ambiguous)?;
     let regenerate = plan_regenerate(cfg, &changed_files);
     let docs = plan_docs(db, &changed_ids, &changed_files)?;
     let copies = plan_copies(db, sources, &changed_files)?;
-    let consumers = plan_consumers(db, &changed_files)?;
+    let consumers = plan_consumers(db, &changed_files, args.include_ambiguous)?;
     let risk = plan_risk(db, &changed_ids, &changed_files)?;
 
     Ok(json!({
@@ -114,6 +115,7 @@ fn plan_tests(
     db: &Connection,
     observed_db: Option<&Path>,
     changed_ids: &BTreeSet<String>,
+    include_ambiguous: bool,
 ) -> Result<Vec<Value>, String> {
     let mut test_ids: BTreeSet<String> = BTreeSet::new();
     let mut seen: HashSet<String> = changed_ids.iter().cloned().collect();
@@ -122,10 +124,10 @@ fn plan_tests(
         let mut next: Vec<String> = Vec::new();
         for id in &frontier {
             let mut stmt = db
-                .prepare("SELECT from_id FROM edges WHERE type IN ('calls','tests') AND to_id=?1")
+                .prepare("SELECT from_id FROM edges WHERE type IN ('calls','tests') AND to_id=?1 AND (?2 OR reason IS NULL OR reason NOT LIKE '%ambiguous%')")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(rusqlite::params![id], |r| r.get::<_, String>(0))
+                .query_map(rusqlite::params![id, include_ambiguous], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 let from = row.map_err(|e| e.to_string())?;
@@ -330,13 +332,13 @@ fn plan_docs(
     Ok(out)
 }
 
-fn plan_consumers(db: &Connection, changed_files: &BTreeSet<String>) -> Result<Vec<Value>, String> {
+fn plan_consumers(db: &Connection, changed_files: &BTreeSet<String>, include_ambiguous: bool) -> Result<Vec<Value>, String> {
     let mut out: Vec<Value> = Vec::new();
         let mut stmt = db
-            .prepare("SELECT from_id, to_id, type FROM edges WHERE type IN ('reads','constructs')")
+            .prepare("SELECT from_id, to_id, type FROM edges WHERE type IN ('reads','constructs') AND (?1 OR reason IS NULL OR reason NOT LIKE '%ambiguous%')")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .query_map(rusqlite::params![include_ambiguous], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
             .map_err(|e| e.to_string())?;
         let mut changed_field_ids: HashSet<String> = HashSet::new();
         {
