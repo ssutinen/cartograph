@@ -150,22 +150,6 @@ pub fn trace_files(traces_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    fn go(p: &[char], n: &[char]) -> bool {
-        if p.is_empty() {
-            return n.is_empty();
-        }
-        match p[0] {
-            '*' => (0..=n.len()).any(|i| go(&p[1..], &n[i..])),
-            '?' => !n.is_empty() && go(&p[1..], &n[1..]),
-            c => !n.is_empty() && n[0] == c && go(&p[1..], &n[1..]),
-        }
-    }
-    go(&p, &n)
-}
-
 fn graph_node_ids(graph: &Path) -> Result<HashSet<String>, String> {
     if !graph.exists() {
         return Err(format!(
@@ -699,7 +683,7 @@ pub fn merge(
     let selected: Vec<PathBuf> = match session_glob {
         Some(g) => files
             .into_iter()
-            .filter(|f| f.file_name().map(|n| glob_match(g, &n.to_string_lossy())).unwrap_or(false))
+            .filter(|f| f.file_name().map(|n| crate::lang::glob_match(g, &n.to_string_lossy())).unwrap_or(false))
             .collect(),
         None => files,
     };

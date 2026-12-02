@@ -158,6 +158,14 @@ fn plan_tests(
         }
         _ => HashSet::new(),
     };
+    let pkg_label: Option<String> = db
+        .query_row("SELECT label FROM nodes WHERE kind='package' LIMIT 1", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let pkg_flag = match &pkg_label {
+        Some(p) => format!("-p {p} "),
+        None => String::new(),
+    };
     let mut by_cmd: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for tid in &test_ids {
         let path: Option<String> = db
@@ -203,6 +211,22 @@ fn plan_tests(
             (
                 format!("node --test {path}"),
                 format!("tests edge from changed code; TS/JS test file {path}"),
+            )
+        } else if let Some(stem) = path.strip_prefix("tests/").and_then(|r| r.strip_suffix(".rs")) {
+            (
+                format!("cargo test {pkg_flag}--test {stem}"),
+                format!("tests edge from changed code; integration test target tests/{stem}.rs"),
+            )
+        } else if path.starts_with("src/") {
+            let qual = tid
+                .strip_prefix("test:")
+                .unwrap_or(tid)
+                .strip_prefix(&format!("{path}::"))
+                .unwrap_or("")
+                .to_string();
+            (
+                format!("cargo test {pkg_flag}{qual}"),
+                format!("tests edge from changed code; unit test in {path}"),
             )
         } else {
             continue;
