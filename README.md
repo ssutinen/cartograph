@@ -6,7 +6,7 @@ Three layers, strictly one-directional: tree-sitter + manifest parsers → `grap
 
 ## Status
 
-v0.6 — change planner on top of v0.5 (Rust + Go + TypeScript/Svelte indexing, manifests, churn, all query verbs, validate, the HTML bundle, and the local evidence layer `carto trace` + `query observed`/`drift`/`coverage --observed`): trustworthy edges (no cross-crate calls into `#[cfg(test)]`/private items or local closures), brief-by-default `deps`/`impact` with `--full`/`--fields`, stale-graph reporting at query time + `carto index --changed`, struct-field nodes with `constructs`/`reads` edges, `[[bindings]]` → `generates` edges for generated code, `dupes --protocol`, semantic-only blast radius in `suggest`, `carto plan`, and `carto trace run cargo-test`.
+v0.7 — signal-quality pass on top of v0.6 (Rust + Go + TypeScript/Svelte indexing, manifests, churn, all query verbs, validate, the HTML bundle, and the local evidence layer `carto trace` + `query observed`/`drift`/`coverage --observed`): no more intra-crate Rust file-cycle artifacts in `cycles --file`, `trace` never routes through doc nodes, `coverage` reaches integration tests through macro-generated/unresolved crate entries (inferred `tests` edges with `reason: "crate-call-fallback"`), doc `references` skip common names and scope colocated docs to their package, `search --kind doc` matches doc titles, `plan` docs are ranked and capped, drift never flags dev-/build-declared deps, and `dupes --protocol` prints its groups/pairs in JSONL mode.
 
 ## Install / build
 
@@ -178,7 +178,8 @@ Self-host check: `cargo run --release -- index --root . --out .carto && cargo ru
 | v0.3 | HTML bundle: Explore mode, three panels, semantic zoom, deep links | shipped (canvas grid + tree + search + Deps/Metrics/Source tabs + deep links); semantic zoom/Sugiyama next |
 | v0.4 | Impact mode, saved views, subgraph/dead-weight UI | **this** (in the bundle: impact rings + dimming, saved views in localStorage, subgraph highlight + dead-weight list) |
 | v0.5 | Local evidence layer: trace event schema, `carto trace record/merge/forget` + cargo-test adapter, `observed.db`, `query observed`/`drift`/`coverage --observed` | shipped |
-| v0.6 | Change planner: trustworthy call edges, brief `deps`/`impact`, staleness + `index --changed`, field `constructs`/`reads`, `[[bindings]]` `generates`, `dupes --protocol`, `carto plan`, `trace run cargo-test`, semantic-only blast radius | **this** |
+| v0.6 | Change planner: trustworthy call edges, brief `deps`/`impact`, staleness + `index --changed`, field `constructs`/`reads`, `[[bindings]]` `generates`, `dupes --protocol`, `carto plan`, `trace run cargo-test`, semantic-only blast radius | shipped |
+| v0.7 | Signal-quality pass: honest file cycles (no intra-crate artifacts), doc-free traces, coverage of macro-generated crate entries, precise doc references + title search, ranked/capped plan docs, dev-deps excluded from drift, fixed `dupes --protocol` JSONL | **this** |
 | v1.0 | Packaging (brew/crates.io/npm), docs, fixture repo | |
 | v2 | History mode, diff-based impact, MCP server over the query core | |
 | v3 | Incremental indexing, Mermaid/dot export, agent-facing AGENTS.md generation | |

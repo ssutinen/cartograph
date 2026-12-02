@@ -295,3 +295,66 @@ fn plan_docs_are_capped_and_ranked() {
         docs
     );
 }
+
+#[test]
+fn dev_dependencies_do_not_count_as_drift() {
+    let dir = write_fixture(
+        "devdrift",
+        &[
+            (".gitignore", "/.carto\n"),
+            (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"devdrift\"\n"),
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/app\", \"crates/helper\"]\n"),
+            ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n\n[dev-dependencies]\nhelper = { path = \"../helper\" }\n"),
+            ("crates/helper/Cargo.toml", "[package]\nname = \"helper\"\n"),
+            ("crates/helper/src/lib.rs", "pub fn support() -> u8 { 1 }\n"),
+            (
+                "crates/app/src/lib.rs",
+                "pub fn run() -> u8 { 0 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(helper::support(), 1); }\n}\n",
+            ),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["node", "package:app", "--json"]);
+    let v = json_out(&o);
+    let n = v.get("node").unwrap_or(&v);
+    assert!(
+        n.get("drift").is_none(),
+        "dev-dependency used by tests must not be drift: {n}"
+    );
+}
+
+#[test]
+fn dupes_protocol_jsonl_lines_are_never_null() {
+    let dir = write_fixture(
+        "dupesproto",
+        &[
+            (".gitignore", "/.carto\n"),
+            (".carto.toml", "languages = [\"typescript\"]\n\n[repo]\nname = \"dupesproto\"\n"),
+            ("web/package.json", "{\"name\": \"dupesproto-web\", \"private\": true}\n"),
+            (
+                "web/src/a.ts",
+                "export function warmBoot(mod: any) {\n  const m = WebAssembly.compile(mod);\n  const digest = crypto.digest(m);\n  return digest;\n}\n",
+            ),
+            (
+                "web/src/b.ts",
+                "export function hotBoot(mod: any) {\n  const m = WebAssembly.compile(mod);\n  const digest = crypto.digest(m);\n  return digest;\n}\n",
+            ),
+            (
+                "web/src/c.ts",
+                "export function unrelated(x: number) {\n  return x + 1;\n}\n",
+            ),
+        ],
+    );
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["dupes", "--protocol", "--min-loc", "2", "--limit", "5"]);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(!stdout.trim().is_empty(), "dupes --protocol should emit lines");
+    for line in stdout.lines() {
+        assert!(
+            !line.contains("null"),
+            "dupes --protocol JSONL line must not contain nulls: {line}"
+        );
+    }
+}

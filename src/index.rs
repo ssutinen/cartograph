@@ -1939,6 +1939,13 @@ fn compute_package_drift(
             .filter(|d| d.starts_with("package:"))
             .cloned()
             .collect();
+        let dev_or_build: Vec<String> = p
+            .dev_declared
+            .iter()
+            .chain(p.build_declared.iter())
+            .filter(|d| d.starts_with("package:"))
+            .cloned()
+            .collect();
         let mut drift = Vec::new();
         for d in &declared_pkgs {
             if !actual.contains(d) {
@@ -1946,7 +1953,7 @@ fn compute_package_drift(
             }
         }
         for a in &actual {
-            if !declared_pkgs.contains(a) {
+            if !declared_pkgs.contains(a) && !dev_or_build.contains(a) {
                 drift.push(format!("undeclared:{a}"));
             }
         }
