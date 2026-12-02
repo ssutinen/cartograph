@@ -298,24 +298,31 @@ pub(crate) fn search(db: &Connection, term: &str, kind: Option<&str>, limit: usi
     }
     let t = term.to_lowercase();
     let sql = match kind {
-        Some(k) => format!("SELECT id, kind, label FROM nodes WHERE kind='{k}' ORDER BY id"),
-        None => "SELECT id, kind, label FROM nodes ORDER BY id".to_string(),
+        Some(k) => format!("SELECT id, kind, label, path FROM nodes WHERE kind='{k}' ORDER BY id"),
+        None => "SELECT id, kind, label, path FROM nodes ORDER BY id".to_string(),
     };
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
         .map_err(|e| e.to_string())?;
     let mut hits: Vec<(i64, String, Value)> = Vec::new();
     for row in rows {
-        let (id, k, label) = row.map_err(|e| e.to_string())?;
-        let label = label.unwrap_or_default().to_lowercase();
+        let (id, k, label, path) = row.map_err(|e| e.to_string())?;
+        let label_lc = label.as_deref().unwrap_or_default().to_lowercase();
         let s_id = fuzzy(&t, &id.to_lowercase());
-        let s_label = fuzzy(&t, &label);
+        let s_label = fuzzy(&t, &label_lc);
         if let Some(score) = [s_id, s_label].into_iter().flatten().max() {
             hits.push((
                 -score,
                 id.clone(),
-                json!({"id": id, "kind": k, "label": label, "score": score}),
+                json!({"id": id, "kind": k, "label": label, "path": path, "score": score}),
             ));
         }
     }

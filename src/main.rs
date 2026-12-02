@@ -1,7 +1,7 @@
 use carto::model::*;
 use carto::{config, index, query, validate};
 use clap::{Args, Parser, Subcommand};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +32,8 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long, default_value = ".carto")]
         out: PathBuf,
+        #[arg(long)]
+        changed: bool,
     },
     Query(QueryArgs),
     Export {
@@ -139,6 +141,95 @@ fn print_line(line: &str) {
     let _ = out.flush();
 }
 
+fn stale_paths(db: &rusqlite::Connection, resp: &query::Resp, root: &PathBuf, sources: &PathBuf) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut push_path = |p: Option<String>, paths: &mut Vec<String>| {
+        if let Some(p) = p {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    };
+    for item in &resp.items {
+        if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+            push_path(Some(p.to_string()), &mut paths);
+        } else if let Some(p) = item.get("node").and_then(|n| n.get("path")).and_then(|v| v.as_str()) {
+            push_path(Some(p.to_string()), &mut paths);
+        } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if let Ok(Some(p)) = db.query_row(
+                "SELECT path FROM nodes WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get::<_, Option<String>>(0),
+            ) {
+                push_path(Some(p), &mut paths);
+            }
+        }
+    }
+    if let Some(doc) = &resp.doc {
+        for key in ["nodes", "set", "tests", "items"] {
+            if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(id) = v.as_str() {
+                        if let Ok(Some(p)) = db.query_row(
+                            "SELECT path FROM nodes WHERE id=?1",
+                            rusqlite::params![id],
+                            |r| r.get::<_, Option<String>>(0),
+                        ) {
+                            push_path(Some(p), &mut paths);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|p| {
+            let cur = std::fs::read(root.join(p)).unwrap_or_default();
+            let old = std::fs::read(sources.join(p)).unwrap_or_default();
+            if old.is_empty() && cur.is_empty() {
+                return false;
+            }
+            let h = |b: &[u8]| {
+                use std::hash::{Hash, Hasher};
+                let mut hh = std::collections::hash_map::DefaultHasher::new();
+                b.hash(&mut hh);
+                hh.finish()
+            };
+            h(&cur) != h(&old)
+        })
+        .collect()
+}
+
+fn brief_line(item: &Value, fields: &[String]) -> String {
+    const DEFAULT_FIELDS: [&str; 5] = ["id", "type", "confidence", "reason", "path"];
+    let fields: Vec<&str> = if fields.is_empty() {
+        DEFAULT_FIELDS.to_vec()
+    } else {
+        fields.iter().map(|s| s.as_str()).collect()
+    };
+    let mut obj = serde_json::Map::new();
+    for f in fields {
+        let v = match f {
+            "path" => item
+                .get("path")
+                .cloned()
+                .or_else(|| item.get("node").and_then(|n| n.get("path")).cloned()),
+            "type" => item
+                .get("type")
+                .cloned()
+                .or_else(|| item.get("kind").cloned()),
+            _ => item.get(f).cloned(),
+        };
+        if let Some(v) = v {
+            if !v.is_null() {
+                obj.insert(f.to_string(), v);
+            }
+        }
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
 fn empty_result_reason(context: &str, reason: &str) -> u8 {
     let _ = writeln!(
         io::stderr(),
@@ -164,8 +255,12 @@ fn run(cli: Cli) -> Result<u8, String> {
             print_line(&json!({"ok": true, "config": p.to_string_lossy()}).to_string());
             Ok(0)
         }
-        Command::Index { root, config, out } => {
-            let outcome = index::run(&root, config.as_deref(), &out)?;
+        Command::Index { root, config, out, changed } => {
+            let (outcome, changed_files) = if changed {
+                index::run_changed(&root, config.as_deref(), &out)?
+            } else {
+                (index::run(&root, config.as_deref(), &out)?, Vec::new())
+            };
             let g = &outcome.graph;
             let count = |kind: &str| g.nodes.values().filter(|n| n.kind == kind).count();
             print_line(&json!({
@@ -183,6 +278,7 @@ fn run(cli: Cli) -> Result<u8, String> {
                     "symbols": count(KIND_SYMBOL),
                     "tests": count(KIND_TEST),
                     "docs": count(KIND_DOC),
+                    "changed": changed_files,
                     "seconds": (outcome.seconds * 1000.0).round() / 1000.0,
                 }).to_string());
             Ok(0)
@@ -206,8 +302,13 @@ fn run(cli: Cli) -> Result<u8, String> {
                 query::Verb::Grep { pattern, path, limit } => {
                     query::grep(&sources, pattern, path.as_deref(), *limit)?
                 }
-                query::Verb::Dupes { min_loc, threshold, limit } => {
-                    query::dupes(&db, &sources, *min_loc, *threshold, *limit)?
+                query::Verb::Dupes { min_loc, threshold, limit, protocol, between, by } => {
+                    if *protocol {
+                        let thr = if *threshold == 0.8 { 0.4 } else { *threshold };
+                        query::dupes_protocol(&db, &sources, *min_loc, thr, *limit, between.as_deref(), by.as_deref())?
+                    } else {
+                        query::dupes(&db, &sources, *min_loc, *threshold, *limit, between.as_deref(), by.as_deref())?
+                    }
                 }
                 query::Verb::Suggest { id, limit } => query::suggest(&db, &sources, id, *limit)?,
                 query::Verb::Diff { a, b } => {
@@ -247,6 +348,25 @@ fn run(cli: Cli) -> Result<u8, String> {
                 }
                 _ => query::execute(&db, &args.verb)?,
             };
+            let repo_root = args
+                .graph
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stale = stale_paths(&db, &resp, &repo_root, &sources);
+            let mut resp = resp;
+            if !stale.is_empty() {
+                if args.json {
+                    if let Some(doc) = resp.doc.as_mut() {
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert("stale".to_string(), json!(stale));
+                        }
+                    }
+                } else {
+                    let _ = writeln!(io::stderr(), "{}", json!({"stale": stale}));
+                }
+            }
             if resp.items.is_empty() {
                 let evidence_verb = matches!(
                     &args.verb,
@@ -269,6 +389,8 @@ fn run(cli: Cli) -> Result<u8, String> {
                 if evidence_verb {
                     if let Some(doc) = &resp.doc {
                         print_line(&serde_json::to_string(doc).unwrap());
+                        let _ = writeln!(io::stderr(), "{}", json!({"empty": true, "reason": reason, "note": "no matching results", "query": format!("{:?}", args.verb)}));
+                        return Ok(1);
                     }
                 }
                 return Ok(empty_result_reason(&format!("{:?}", args.verb), reason));
@@ -277,8 +399,17 @@ fn run(cli: Cli) -> Result<u8, String> {
                 let doc = resp.doc.unwrap_or_else(|| json!(resp.items));
                 print_line(&serde_json::to_string_pretty(&doc).unwrap());
             } else {
+                let brief_fields: Option<&Vec<String>> = match &args.verb {
+                    query::Verb::Deps { full, fields, .. } | query::Verb::Impact { full, fields, .. } if !*full => {
+                        Some(fields)
+                    }
+                    _ => None,
+                };
                 for item in &resp.items {
-                    print_line(&serde_json::to_string(item).unwrap());
+                    match brief_fields {
+                        Some(fields) => print_line(&brief_line(item, fields)),
+                        None => print_line(&serde_json::to_string(item).unwrap()),
+                    }
                 }
             }
             Ok(0)

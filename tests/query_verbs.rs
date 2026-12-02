@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 mod common;
 use common::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -291,7 +291,7 @@ fn query_grep_cards_and_tiers() {
         .expect("run->helper edge");
     assert!(helper["node"]["signature"].as_str().unwrap().contains("pub fn helper"), "node card on deps item: {helper}");
 
-    let o = query(&graph, &["impact", "package:beta"]);
+    let o = query(&graph, &["impact", "package:beta", "--full"]);
     let items: Vec<Value> = String::from_utf8_lossy(&o.stdout)
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -299,6 +299,9 @@ fn query_grep_cards_and_tiers() {
     let alpha = items.iter().find(|i| i["id"] == "package:alpha").expect("alpha in impact(beta)");
     assert_eq!(alpha["label"], "alpha");
     assert!(alpha["hop"].as_u64().unwrap() >= 1);
+    let o = query(&graph, &["impact", "package:beta"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.lines().all(|l| !l.contains("\"signature\"")), "impact default is brief: {text}");
 
     let o = query(&graph, &["subgraph", "file:crates/alpha/src/lib.rs", "--type", "imports", "--json"]);
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
@@ -374,3 +377,100 @@ fn query_ux_suggestions_coverage_external_and_empty() {
     assert_eq!(v["ok"], true);
 }
 
+
+#[test]
+fn deps_brief_is_default_and_full_fields_selectable() {
+    let dir = fixture_dir("brief");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!(v.get("node").is_none(), "brief line carries no full node: {line}");
+        assert!(v.get("id").is_some() && v.get("type").is_some() && v.get("confidence").is_some() && v.get("path").is_some());
+        assert!(line.len() < 200, "brief line under 200 bytes: {line}");
+    }
+    let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls", "--full"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("\"node\""), "--full keeps today's output: {text}");
+    let o = query(&graph, &["deps", "symbol:crates/alpha/src/lib.rs::run", "--out", "--type", "calls", "--fields", "id,reason"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!(v.as_object().unwrap().keys().all(|k| k == "id" || k == "reason"), "only chosen fields: {line}");
+    }
+}
+
+#[test]
+fn index_changed_reports_stale_and_reindexes_fast() {
+    let dir = fixture_dir("changed");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let target = dir.join("crates/alpha/src/util.rs");
+    fs::write(&target, "pub fn helper() -> u32 {\n    42\n}\n").unwrap();
+    let o = query(&graph, &["node", "symbol:crates/alpha/src/util.rs::helper", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert_eq!(v["stale"], json!(["crates/alpha/src/util.rs"]), "edited file is stale: {v}");
+    let mut cmd = carto();
+    cmd.args(["index", "--root", dir.to_str().unwrap(), "--out", graph.to_str().unwrap(), "--changed"]);
+    let t = std::time::Instant::now();
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "index --changed: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = stdout_json(&o);
+    assert_eq!(v["changed"], json!(["crates/alpha/src/util.rs"]));
+    assert!(t.elapsed().as_secs() < 3, "index --changed under 3s: {:?}", t.elapsed());
+    let o = query(&graph, &["node", "symbol:crates/alpha/src/util.rs::helper", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    assert!(v.get("stale").is_none(), "no stale after reindex: {v}");
+    assert_eq!(v["signature"], "pub fn helper() -> u32");
+}
+
+#[test]
+fn dupes_protocol_groups_by_shared_abi_names() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-proto-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\", \"typescript\"]\n\n[repo]\nname = \"proto\"\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/abi/Cargo.toml", "[package]\nname = \"abi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/abi/src/lib.rs",
+            "#[no_mangle]\npub extern \"C\" fn widget_alloc(len: usize) -> usize {\n    len\n}\n#[no_mangle]\npub extern \"C\" fn widget_invoke(ptr: usize) -> usize {\n    ptr\n}\n",
+        ),
+        ("web/a.mjs", "const ex = getExports();\nexport function runA(p) {\n  const ptr = ex.widget_alloc(p.length);\n  return ex.widget_invoke(ptr);\n}\n"),
+        ("tools/b.mjs", "const ex = getExports();\nexport function runB(p) {\n  const ptr = ex.widget_alloc(p.length);\n  return ex.widget_invoke(ptr);\n}\n"),
+        ("web/unrelated.ts", "export function format(x: number) {\n  return x.toFixed(2);\n}\n"),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let o = query(&graph, &["dupes", "--protocol", "--by", "file", "--min-loc", "1", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let groups = v["groups"].as_array().unwrap();
+    let hit = groups.iter().find(|g| {
+        let ps: Vec<&str> = g["paths"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        ps.iter().any(|p| p.contains("a.mjs")) && ps.iter().any(|p| p.contains("b.mjs"))
+    });
+    assert!(hit.is_some(), "a.mjs and b.mjs share the ABI protocol: {v}");
+    let o = query(&graph, &["dupes", "--protocol", "--between", "web", "tools", "--min-loc", "1", "--json"]);
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let pairs = v["pairs"].as_array().unwrap();
+    assert!(
+        pairs.iter().any(|p| {
+            let a = p["pathA"].as_str().unwrap_or("");
+            let b = p["pathB"].as_str().unwrap_or("");
+            (a.contains("a.mjs") && b.contains("b.mjs")) || (b.contains("a.mjs") && a.contains("b.mjs"))
+        }),
+        "--between web tools shows the a/b pair: {v}"
+    );
+}

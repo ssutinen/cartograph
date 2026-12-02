@@ -23,6 +23,8 @@ struct State<'a> {
     uses: Vec<UsePath>,
     calls: Vec<CallSite>,
     imports: Vec<ImportBinding>,
+    structs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    field_uses: Vec<crate::rustparse::FieldUse>,
 }
 
 pub fn extract_svelte_scripts(src: &[u8]) -> Vec<u8> {
@@ -59,6 +61,8 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         uses: Vec::new(),
         calls: Vec::new(),
         imports: Vec::new(),
+        structs: std::collections::HashMap::new(),
+        field_uses: Vec::new(),
     };
     visit(root, &mut st);
     ParsedFile {
@@ -72,8 +76,11 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
         pub_uses: Vec::new(),
         calls: st.calls,
         path_refs: Vec::new(),
-        structs: std::collections::HashMap::new(),
+        structs: st.structs,
         field_refs: std::collections::HashMap::new(),
+        field_uses: st.field_uses,
+        ts_exports: Vec::new(),
+        abi_names: Vec::new(),
         results: std::collections::HashMap::new(),
         import_bindings: st.imports,
     }
@@ -81,6 +88,30 @@ pub fn parse_ts(path: &str, src: &[u8], tsx: bool) -> ParsedFile {
 
 fn count_complexity(node: Node, src: &[u8]) -> u64 {
     crate::lang::count_complexity(node, src, BRANCH_KINDS, BINARY_KIND)
+}
+
+fn collect_ts_props(
+    node: Node,
+    src: &[u8],
+    tn: &str,
+    structs: &mut std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) {
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        match ch.kind() {
+            "property_signature" => {
+                if let Some(n) = ch.child_by_field_name("name") {
+                    let ty = ch
+                        .child_by_field_name("type")
+                        .map(|t| text(t, src))
+                        .unwrap_or_default();
+                    structs.entry(tn.to_string()).or_default().insert(text(n, src), ty);
+                }
+            }
+            "statement_block" | "object_type" => collect_ts_props(ch, src, tn, structs),
+            _ => {}
+        }
+    }
 }
 
 fn add_symbol(st: &mut State, node: Node, kind: &str, name: String, in_impl: bool) {
@@ -275,15 +306,58 @@ fn visit(node: Node, st: &mut State) {
         }
         "interface_declaration" => {
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "interface", text(n, st.src), false);
+                let tn = text(n, st.src);
+                add_symbol(st, node, "interface", tn.clone(), false);
+                if let Some(body) = node.child_by_field_name("body") {
+                    collect_ts_props(body, st.src, &tn, &mut st.structs);
+                }
             }
             return;
         }
         "type_alias_declaration" => {
             if let Some(n) = node.child_by_field_name("name") {
-                add_symbol(st, node, "type", text(n, st.src), false);
+                let tn = text(n, st.src);
+                add_symbol(st, node, "type", tn.clone(), false);
+                if let Some(v) = node.child_by_field_name("value") {
+                    if v.kind() == "object_type" {
+                        collect_ts_props(v, st.src, &tn, &mut st.structs);
+                    }
+                }
             }
             return;
+        }
+        "member_expression" => {
+            let is_call_fn = node
+                .parent()
+                .map(|p| p.kind() == "call_expression" && p.child_by_field_name("function").map(|f| f == node).unwrap_or(false))
+                .unwrap_or(false);
+            if !is_call_fn {
+                if let Some(p) = node.child_by_field_name("property") {
+                    let caller = st.caller.last().cloned().unwrap_or_default();
+                    st.field_uses.push(crate::rustparse::FieldUse {
+                        caller,
+                        type_name: String::new(),
+                        field: text(p, st.src),
+                        write: false,
+                    });
+                }
+            }
+        }
+        "object" => {
+            let caller = st.caller.last().cloned().unwrap_or_default();
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                if ch.kind() == "pair" {
+                    if let Some(k) = ch.child_by_field_name("key") {
+                        st.field_uses.push(crate::rustparse::FieldUse {
+                            caller: caller.clone(),
+                            type_name: String::new(),
+                            field: text(k, st.src),
+                            write: true,
+                        });
+                    }
+                }
+            }
         }
         "lexical_declaration" | "variable_declaration" => {
             let module_level = st.scope.is_empty() && st.caller.is_empty();
@@ -357,6 +431,7 @@ fn visit(node: Node, st: &mut State) {
                         self_ty: String::new(),
                         base_ty: String::new(),
                         reason: None,
+                        local_bound: false,
                     });
                     if is_test_call {
                         if let Some((tname, cb)) = test_callback(node, st.src) {
@@ -530,6 +605,67 @@ fn find_top_level(hay: &str, needle: &str) -> Option<usize> {
     None
 }
 
+pub fn svelte_markup_field_uses(src: &[u8]) -> Vec<crate::rustparse::FieldUse> {
+    let s = String::from_utf8_lossy(src);
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        if rest.starts_with("<script") || rest.starts_with("<style") {
+            let close = if rest.starts_with("<script") { "</script>" } else { "</style>" };
+            if let Some(gt) = rest.find('>') {
+                let tag_end = i + gt + 1;
+                if let Some(c) = s[tag_end..].find(close) {
+                    i = tag_end + c + close.len();
+                    continue;
+                }
+            }
+        }
+        if rest.starts_with("<!--") {
+            if let Some(c) = rest.find("-->") {
+                i += c + 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' {
+            if let Some((inner, next)) = extract_braced(&s, i) {
+                collect_markup_fields(&inner, &mut out);
+                i = next;
+                continue;
+            }
+        }
+        i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    out
+}
+
+fn collect_markup_fields(inner: &str, out: &mut Vec<crate::rustparse::FieldUse>) {
+    let b = inner.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'.' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let field = &inner[i + 1..j];
+            let prev_ok = i == 0 || b[i - 1] != b'.';
+            if prev_ok && !field.is_empty() {
+                out.push(crate::rustparse::FieldUse {
+                    caller: String::new(),
+                    type_name: String::new(),
+                    field: field.to_string(),
+                    write: false,
+                });
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 fn collect_markup_expr(inner: &str, calls: &mut Vec<CallSite>) {
     let t = inner.trim();
     if t.is_empty() || t.starts_with('/') || t.starts_with(':') {
@@ -578,6 +714,8 @@ fn collect_markup_expr(inner: &str, calls: &mut Vec<CallSite>) {
             uses: Vec::new(),
             calls: Vec::new(),
             imports: Vec::new(),
+            structs: std::collections::HashMap::new(),
+            field_uses: Vec::new(),
         };
         visit(tree.root_node(), &mut st);
         calls.extend(st.calls);

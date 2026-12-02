@@ -949,10 +949,24 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
     let conn = Connection::open(graph).map_err(|e| format!("open {}: {e}", graph.display()))?;
     check_format_version(&conn)?;
     let mut stmt = conn
-        .prepare("SELECT id FROM nodes WHERE kind='test'")
+        .prepare("SELECT id, path, package FROM nodes WHERE kind='test'")
         .map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-    let test_ids: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+        .map_err(|e| e.to_string())?;
+    let mut test_rows: Vec<(String, String, Option<String>)> = Vec::new();
+    for r in rows {
+        test_rows.push(r.map_err(|e| e.to_string())?);
+    }
+    let test_ids: Vec<String> = test_rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut file_tests: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_pkg: HashMap<String, String> = HashMap::new();
+    for (id, path, pkg) in &test_rows {
+        file_tests.entry(path.clone()).or_default().push(id.clone());
+        if let Some(p) = pkg {
+            file_pkg.insert(path.clone(), p.clone());
+        }
+    }
     let text = match input {
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?,
         None => {
@@ -965,8 +979,57 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
     };
     let mut events: Vec<TraceEvent> = Vec::new();
     let mut unresolved_names: Vec<String> = Vec::new();
+    let mut current_files: Option<Vec<String>> = None;
     for line in text.lines() {
         let line = line.trim_end();
+        if let Some(rest) = line.trim_start().strip_prefix("Running ") {
+            if let Some(open) = rest.find('(') {
+                let mut rel = rest[..open].trim().to_string();
+                let target = rest[open + 1..].trim_end_matches(')');
+                let stem = target.rsplit('/').next().unwrap_or(target);
+                let stem = stem.rsplit_once('-').map(|(s, _)| s).unwrap_or(stem).to_string();
+                rel = rel.strip_prefix("unittests ").unwrap_or(&rel).to_string();
+                let mut cands: Vec<String> = file_tests
+                    .keys()
+                    .filter(|p| p.ends_with(&format!("/{rel}")))
+                    .cloned()
+                    .collect();
+                if cands.len() > 1 {
+                    let by_stem: Vec<String> = cands
+                        .iter()
+                        .filter(|p| p.rsplit('/').next().unwrap_or("").trim_end_matches(".rs") == stem)
+                        .cloned()
+                        .collect();
+                    if !by_stem.is_empty() {
+                        cands = by_stem;
+                    }
+                }
+                if cands.len() > 1 {
+                    let pkg_names: Vec<String> = file_pkg
+                        .values()
+                        .map(|p| p.trim_start_matches("package:").replace('-', "_"))
+                        .collect();
+                    let hit = pkg_names
+                        .iter()
+                        .filter(|pn| !pn.is_empty() && target.split('/').any(|seg| seg.starts_with(pn.as_str()) || seg.replace('-', "_").starts_with(pn.as_str())))
+                        .max_by_key(|pn| pn.len())
+                        .cloned();
+                    if let Some(pn) = hit {
+                        let pkg_name = pn.replace('_', "-");
+                        let by_pkg: Vec<String> = cands
+                            .iter()
+                            .filter(|p| file_pkg.get(*p).map(|pk| pk.trim_start_matches("package:") == pkg_name).unwrap_or(false))
+                            .cloned()
+                            .collect();
+                        if !by_pkg.is_empty() {
+                            cands = by_pkg;
+                        }
+                    }
+                }
+                current_files = Some(cands);
+            }
+            continue;
+        }
         let rest = match line.strip_prefix("test ") {
             Some(r) => r,
             None => continue,
@@ -982,21 +1045,35 @@ pub fn adapt_cargo_test(graph: &Path, input: Option<&Path>, out_dir: &Path) -> R
         };
         let name = name.trim();
         let name_segs: Vec<&str> = name.split("::").collect();
-        let matches: Vec<&String> = test_ids
+        let id_segs_of = |id: &String| -> Vec<String> {
+            id.strip_prefix("test:")
+                .unwrap_or(id)
+                .split("::")
+                .map(|s| {
+                    let base = s.rsplit('/').next().unwrap_or(s);
+                    base.strip_suffix(".rs").unwrap_or(base).to_string()
+                })
+                .collect()
+        };
+        let in_scope: Vec<&String> = match &current_files {
+            Some(files) => test_ids
+                .iter()
+                .filter(|id| {
+                    let path = id
+                        .strip_prefix("test:")
+                        .unwrap_or(id)
+                        .split("::")
+                        .next()
+                        .unwrap_or("");
+                    files.iter().any(|f| f == path)
+                })
+                .collect(),
+            None => test_ids.iter().collect(),
+        };
+        let matches: Vec<&String> = in_scope
             .iter()
-            .filter(|id| {
-                let id_segs: Vec<String> = id
-                    .strip_prefix("test:")
-                    .unwrap_or(id)
-                    .split("::")
-                    .map(|s| {
-                        let base = s.rsplit('/').next().unwrap_or(s);
-                        base.strip_suffix(".rs").unwrap_or(base).to_string()
-                    })
-                    .collect();
-                let l = longest_suffix_match(&name_segs, &id_segs);
-                l == name_segs.len()
-            })
+            .filter(|id| longest_suffix_match(&name_segs, &id_segs_of(id)) == name_segs.len())
+            .map(|id| *id)
             .collect();
         let test_id = if matches.len() == 1 {
             Some(matches[0].clone())

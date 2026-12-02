@@ -18,6 +18,8 @@ pub struct CartoConfig {
     #[serde(default)]
     pub generated: Vec<GeneratedCfg>,
     #[serde(default)]
+    pub bindings: Vec<BindingCfg>,
+    #[serde(default)]
     pub trace: TraceCfg,
 }
 
@@ -51,6 +53,13 @@ pub struct ContractCfg {
     pub path: Option<String>,
     #[serde(default)]
     pub implemented_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindingCfg {
+    pub tool: String,
+    #[serde(default)]
+    pub out: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

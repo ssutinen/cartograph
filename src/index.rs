@@ -52,6 +52,328 @@ struct ImportMaps {
 }
 
 pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<IndexOutcome, String> {
+    run_inner(root, config_path, out_dir, false)
+}
+
+pub fn run_changed(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<(IndexOutcome, Vec<String>), String> {
+    let t0 = Instant::now();
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("root {}: {e}", root.display()))?;
+    let cfg = match config_path {
+        Some(p) => config::load_path(p)?,
+        None => config::load(&root)?,
+    };
+    let disc = walk::discover(&root, &cfg)?;
+    let sources_dir = out_dir.join("sources");
+    let mut changed: Vec<String> = Vec::new();
+    for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).chain(disc.docs.iter()) {
+        let cur = std::fs::read(root.join(f)).unwrap_or_default();
+        let old = std::fs::read(sources_dir.join(f)).unwrap_or_default();
+        if content_hash(&cur) != content_hash(&old) {
+            changed.push(f.clone());
+        }
+    }
+    let deleted: Vec<String> = std::fs::read_dir(&sources_dir)
+        .map(|rd| {
+            let mut v: Vec<String> = Vec::new();
+            for e in rd.flatten() {
+                collect_rel(&sources_dir, &e.path(), &mut v);
+            }
+            v
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| {
+            !disc.rust.contains(f)
+                && !disc.go.contains(f)
+                && !disc.ts.contains(f)
+                && !disc.docs.contains(f)
+        })
+        .collect();
+    changed.sort();
+    let graph_path = out_dir.join("graph.db");
+    let mut all_changed: Vec<String> = changed.clone();
+    all_changed.extend(deleted.iter().cloned());
+    all_changed.sort();
+    if all_changed.is_empty() {
+        let g = Graph::from_db(&graph_path)?;
+        return Ok((
+            IndexOutcome {
+                seconds: t0.elapsed().as_secs_f64(),
+                graph: g,
+                graph_path,
+                out_dir: out_dir.to_path_buf(),
+            },
+            changed,
+        ));
+    }
+    let changed_set: HashSet<String> = all_changed.iter().cloned().collect();
+    let old = Graph::from_db(&graph_path)?;
+    let repo_id = old.repo.id.clone();
+    let mut g = old.clone();
+    let removed: HashSet<String> = g
+        .nodes
+        .values()
+        .filter(|n| {
+            n.path.as_ref().map(|p| changed_set.contains(p)).unwrap_or(false)
+                || changed_set.iter().any(|f| {
+                    n.id == format!("file:{f}")
+                        || n.id.starts_with(&format!("symbol:{f}::"))
+                        || n.id.starts_with(&format!("test:{f}::"))
+                        || n.id.starts_with(&format!("module:{f}::"))
+                        || n.id == format!("doc:{f}")
+                })
+        })
+        .map(|n| n.id.clone())
+        .collect();
+    g.edges.retain(|e| !removed.contains(&e.from) && !removed.contains(&e.to));
+    for id in &removed {
+        g.nodes.remove(id);
+    }
+
+    let manifests = manifest::parse(&root, &disc)?;
+    let ts_aliases = crate::tsconfig::collect_aliases(&root, &cfg);
+    let cache_dir = out_dir.join("parse-cache");
+    let sources = parse_sources(&root, &disc, Some(&cache_dir))?;
+    let pkg_workspace = add_workspace_nodes(&mut g, &repo_id, &manifests);
+    let mut pkg_dirs = add_cargo_package_nodes(&mut g, &repo_id, &manifests, &pkg_workspace);
+    pkg_dirs.extend(add_lang_package_nodes(&mut g, &repo_id, &manifests, &pkg_workspace));
+    pkg_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let file_pkg = map_files_to_packages(&disc, &pkg_dirs);
+    let modules = resolve_modules(&sources.rust, &file_pkg, &manifests, &disc.rust);
+    let churn: HashMap<String, (u64, Option<String>)> = HashMap::new();
+    let rust_changed: Vec<String> = disc.rust.iter().filter(|f| changed_set.contains(*f)).cloned().collect();
+    let rust_changed_map: BTreeMap<String, ParsedFile> = rust_changed
+        .iter()
+        .filter_map(|f| sources.rust.get(f).map(|p| (f.clone(), p.clone())))
+        .collect();
+    let rust_changed_list: Vec<String> = rust_changed.clone();
+    add_rust_file_nodes(
+        &mut g,
+        &rust_changed_list,
+        &rust_changed_map,
+        &file_pkg,
+        &modules.mod_node_of_file,
+        &churn,
+        &repo_id,
+    );
+    crate::lang::add_file_nodes(&mut g, &sources.lang, &sources.lang_of, &file_pkg, &churn, &repo_id);
+    add_rust_module_symbol_nodes(&mut g, &sources.rust, &file_pkg, &modules.mod_node_of_file, &churn);
+    let docs_changed: Vec<String> = disc.docs.iter().filter(|f| changed_set.contains(*f)).cloned().collect();
+    add_doc_nodes(&mut g, &repo_id, &docs_changed, &churn);
+    crate::lang::add_config_edges(&mut g, &root, &cfg.contracts, &cfg.deployables, &cfg.generated, &disc.ts)?;
+    let mut imports = resolve_rust_imports(
+        &mut g,
+        &sources.rust,
+        &modules.file_modpath,
+        &file_pkg,
+        &modules.crate_to_pkg,
+        &modules.module_file,
+        &modules.pkg_root_file,
+    );
+    let ws_fn_names: HashSet<String> = sources
+        .all
+        .values()
+        .flat_map(|pf| pf.symbols.iter().filter(|s| s.kind == "fn").map(|s| s.name.clone()))
+        .collect();
+    let changed_names: HashSet<String> = changed_set
+        .iter()
+        .filter_map(|f| sources.all.get(f))
+        .flat_map(|pf| pf.symbols.iter().map(|s| s.name.clone()))
+        .collect();
+    let only = Some(changed_set.clone());
+    let mut unresolved = link_lang_edges(
+        &mut g,
+        &sources,
+        &file_pkg,
+        &mut imports,
+        &ws_fn_names,
+        &disc.ts,
+        &manifests.go_modules,
+        &ts_aliases,
+    );
+    let rust_file_imports = imports.file_imports.clone();
+    for (f, c) in add_call_edges(
+        &mut g,
+        &sources.rust,
+        &rust_file_imports,
+        &file_pkg,
+        &modules,
+        &mut imports,
+        &ws_fn_names,
+        only.as_ref(),
+        &changed_names,
+    ) {
+        let e = unresolved.entry(f).or_insert((0, 0));
+        e.0 += c.0;
+        e.1 += c.1;
+    }
+    add_test_edges(&mut g, &sources.rust);
+    crate::lang::add_field_nodes_and_edges(&mut g, &sources.all, &file_pkg);
+    add_binding_edges(&mut g, &sources.all, &cfg.bindings);
+    add_doc_reference_edges(&mut g, &root, &disc, &sources.rust)?;
+    for (f, (u, x)) in &unresolved {
+        if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
+            n.extra.insert("unresolved_sites".to_string(), json!(u));
+            n.extra.insert("unresolved_external".to_string(), json!(x));
+        }
+    }
+    g.finalize_edges();
+    g.compute_summaries();
+    update_db_incremental(&graph_path, &old, &g, &removed)?;
+    for f in &changed {
+        let dest = sources_dir.join(f);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create sources dir: {e}"))?;
+        }
+        std::fs::copy(root.join(f), &dest).map_err(|e| format!("copy {f}: {e}"))?;
+    }
+    for f in &deleted {
+        let _ = std::fs::remove_file(sources_dir.join(f));
+    }
+    Ok((
+        IndexOutcome {
+            seconds: t0.elapsed().as_secs_f64(),
+            graph: g,
+            graph_path,
+            out_dir: out_dir.to_path_buf(),
+        },
+        changed,
+    ))
+}
+
+pub fn add_binding_edges(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    bindings: &[config::BindingCfg],
+) {
+    for b in bindings {
+        if b.tool != "ts-rs" || b.out.is_empty() {
+            continue;
+        }
+        let out = b.out.trim_end_matches('/');
+        for (f, pf) in parsed {
+            if !f.ends_with(".rs") {
+                continue;
+            }
+            for (tn, sub) in &pf.ts_exports {
+                let ts_file = format!("file:{out}/{}{}.ts", sub, tn);
+                let src_id = format!("symbol:{f}::{tn}");
+                if g.nodes.contains_key(&src_id) && g.nodes.contains_key(&ts_file) {
+                    g.add_edge(&src_id, &ts_file, EDGE_GENERATES, CONF_CERTAIN, Some("ts-rs ts(export)"));
+                }
+                if let Some(fields) = pf.structs.get(tn) {
+                    for field in fields.keys() {
+                        let rust_field = format!("symbol:{f}::{tn}::{field}");
+                        let ts_field = format!("symbol:{out}/{}{}.ts::{tn}::{field}", sub, tn);
+                        if g.nodes.contains_key(&rust_field) && g.nodes.contains_key(&ts_field) {
+                            g.add_edge(&rust_field, &ts_field, EDGE_GENERATES, CONF_CERTAIN, Some("ts-rs ts(export)"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_rel(base: &Path, p: &Path, out: &mut Vec<String>) {
+    if p.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                collect_rel(base, &e.path(), out);
+            }
+        }
+    } else if let Ok(rel) = p.strip_prefix(base) {
+        out.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+}
+
+fn update_db_incremental(
+    path: &Path,
+    old: &Graph,
+    new: &Graph,
+    removed: &HashSet<String>,
+) -> Result<(), String> {
+    let mut conn = rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut del_node = tx.prepare("DELETE FROM nodes WHERE id=?1").map_err(|e| e.to_string())?;
+        let mut del_edge = tx
+            .prepare("DELETE FROM edges WHERE from_id=?1 OR to_id=?1")
+            .map_err(|e| e.to_string())?;
+        for id in removed {
+            del_node.execute(rusqlite::params![id]).map_err(|e| e.to_string())?;
+            del_edge.execute(rusqlite::params![id]).map_err(|e| e.to_string())?;
+        }
+    }
+    let old_nodes: HashSet<&String> = old.nodes.keys().collect();
+    {
+        let mut ins = tx
+            .prepare("INSERT OR REPLACE INTO nodes(id, kind, label, path, package, complexity, churn, drift, doc) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+            .map_err(|e| e.to_string())?;
+        for n in new.nodes.values() {
+            let changed_node = !old_nodes.contains(&n.id)
+                || old.nodes
+                    .get(&n.id)
+                    .map(|o| serde_json::to_string(o).unwrap_or_default() != serde_json::to_string(n).unwrap_or_default())
+                    .unwrap_or(true);
+            if changed_node {
+                let churn = n.churn.as_ref().map(|c| serde_json::to_string(c).unwrap_or_default());
+                let drift = n.drift.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
+                ins.execute(rusqlite::params![
+                    n.id,
+                    n.kind,
+                    n.label,
+                    n.path,
+                    n.package,
+                    n.complexity.map(|c| c as i64),
+                    churn,
+                    drift,
+                    serde_json::to_string(n).map_err(|e| e.to_string())?,
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let old_edges: HashSet<(&String, &String, &String)> = old.edges.iter().map(|e| (&e.from, &e.kind, &e.to)).collect();
+    let mut inserted: HashSet<(String, String, String, String, Option<String>)> = HashSet::new();
+    {
+        let mut ins = tx
+            .prepare("INSERT INTO edges(from_id, to_id, type, confidence, reason) VALUES (?1,?2,?3,?4,?5)")
+            .map_err(|e| e.to_string())?;
+        for e in &new.edges {
+            if removed.contains(&e.from) || removed.contains(&e.to) || !old_edges.contains(&(&e.from, &e.kind, &e.to)) {
+                if !inserted.insert((e.from.clone(), e.to.clone(), e.kind.clone(), e.confidence.clone(), e.reason.clone())) {
+                    continue;
+                }
+                ins.execute(rusqlite::params![e.from, e.to, e.kind, e.confidence, e.reason])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('summaries', ?1)",
+        rusqlite::params![serde_json::to_string(&new.summaries).map_err(|e| e.to_string())?],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('cycles', ?1)",
+        rusqlite::params![serde_json::to_string(&new.cycles).map_err(|e| e.to_string())?],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn run_inner(root: &Path, config_path: Option<&Path>, out_dir: &Path, _changed_only: bool) -> Result<IndexOutcome, String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("root {}: {e}", root.display()))?;
@@ -80,7 +402,8 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     pkg_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let file_pkg = map_files_to_packages(&inputs.disc, &pkg_dirs);
-    let sources = parse_sources(&root, &inputs.disc)?;
+    let cache_dir = out_dir.join("parse-cache");
+    let sources = parse_sources(&root, &inputs.disc, Some(&cache_dir))?;
     let modules = resolve_modules(&sources.rust, &file_pkg, &inputs.manifests, &inputs.disc.rust);
 
     add_rust_file_nodes(
@@ -113,14 +436,25 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
         .values()
         .flat_map(|pf| pf.symbols.iter().filter(|s| s.kind == "fn").map(|s| s.name.clone()))
         .collect();
-    let mut unresolved = link_lang_edges(&mut g, &inputs, &sources, &file_pkg, &mut imports, &ws_fn_names);
+    let mut unresolved = link_lang_edges(
+        &mut g,
+        &sources,
+        &file_pkg,
+        &mut imports,
+        &ws_fn_names,
+        &inputs.disc.ts,
+        &inputs.manifests.go_modules,
+        &inputs.ts_aliases,
+    );
     let rust_file_imports = imports.file_imports.clone();
-    for (f, c) in add_call_edges(&mut g, &sources.rust, &rust_file_imports, &file_pkg, &modules, &mut imports, &ws_fn_names) {
+    for (f, c) in add_call_edges(&mut g, &sources.rust, &rust_file_imports, &file_pkg, &modules, &mut imports, &ws_fn_names, None, &HashSet::new()) {
         let e = unresolved.entry(f).or_insert((0, 0));
         e.0 += c.0;
         e.1 += c.1;
     }
     add_test_edges(&mut g, &sources.rust);
+    crate::lang::add_field_nodes_and_edges(&mut g, &sources.all, &file_pkg);
+    add_binding_edges(&mut g, &sources.all, &inputs.cfg.bindings);
     add_doc_reference_edges(&mut g, &root, &inputs.disc, &sources.rust)?;
     for (f, (u, x)) in &unresolved {
         if let Some(n) = g.nodes.get_mut(&format!("file:{f}")) {
@@ -143,7 +477,8 @@ pub fn run(root: &Path, config_path: Option<&Path>, out_dir: &Path) -> Result<In
     g.finalize_edges();
     g.compute_summaries();
 
-    let (graph_path, out_dir) = write_outputs(&g, &root, out_dir, &inputs.disc, &inputs.cochange)?;
+    let abi_names: Vec<String> = sources.all.values().flat_map(|pf| pf.abi_names.clone()).collect();
+    let (graph_path, out_dir) = write_outputs(&g, &root, out_dir, &inputs.disc, &inputs.cochange, !_changed_only, &abi_names)?;
     Ok(IndexOutcome {
         seconds: t0.elapsed().as_secs_f64(),
         graph: g,
@@ -288,13 +623,42 @@ fn map_files_to_packages(disc: &Discovered, pkg_dirs: &[(String, String)]) -> Ha
     file_pkg
 }
 
-fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String> {
+pub const PARSE_CACHE_VERSION: u64 = 7;
+
+fn cached_parse(cache: Option<&Path>, key: &str, src: &[u8], parse: impl FnOnce() -> ParsedFile) -> ParsedFile {
+    let h = content_hash(src);
+    if let Some(dir) = cache {
+        let path = dir.join(format!("{}.json", content_hash(key.as_bytes())));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if v["content_hash"].as_u64() == Some(h) && v["version"].as_u64() == Some(PARSE_CACHE_VERSION) {
+                    if let Ok(pf) = serde_json::from_value::<ParsedFile>(v["parsed"].clone()) {
+                        return pf;
+                    }
+                }
+            }
+        }
+        let pf = parse();
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(
+            &path,
+            serde_json::to_string(&json!({"version": PARSE_CACHE_VERSION, "content_hash": h, "parsed": pf})).unwrap_or_default(),
+        );
+        return pf;
+    }
+    parse()
+}
+
+fn parse_sources(root: &Path, disc: &Discovered, cache: Option<&Path>) -> Result<ParsedSources, String> {
     let mut rust: BTreeMap<String, ParsedFile> = BTreeMap::new();
     for f in &disc.rust {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
-        rust.insert(f.clone(), rustparse::parse_file(f, &src));
+        rust.insert(
+            f.clone(),
+            cached_parse(cache, f, &src, || rustparse::parse_file(f, &src)),
+        );
     }
-    let (lang, lang_of) = crate::lang::parse_all(root, &disc.go, &disc.ts)?;
+    let (lang, lang_of) = crate::lang::parse_all_cached(root, &disc.go, &disc.ts, cache)?;
     let mut all: BTreeMap<String, ParsedFile> = rust.clone();
     for (k, v) in &lang {
         all.insert(k.clone(), ParsedFile {
@@ -310,6 +674,9 @@ fn parse_sources(root: &Path, disc: &Discovered) -> Result<ParsedSources, String
             path_refs: Vec::new(),
             structs: v.structs.clone(),
             field_refs: v.field_refs.clone(),
+            field_uses: v.field_uses.clone(),
+            ts_exports: v.ts_exports.clone(),
+            abi_names: v.abi_names.clone(),
             results: v.results.clone(),
             import_bindings: v.import_bindings.clone(),
         });
@@ -835,24 +1202,26 @@ fn resolve_rust_imports(
 
 fn link_lang_edges(
     g: &mut Graph,
-    inputs: &Inputs,
     sources: &ParsedSources,
     file_pkg: &HashMap<String, String>,
     imports: &mut ImportMaps,
     ws_fn_names: &HashSet<String>,
+    ts: &[String],
+    go_modules: &[manifest::GoModule],
+    ts_aliases: &[crate::tsconfig::TsAlias],
 ) -> HashMap<String, (u64, u64)> {
     let mut externals_lang: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let ts_set: HashSet<String> = inputs.disc.ts.iter().cloned().collect();
+    let ts_set: HashSet<String> = ts.iter().cloned().collect();
     crate::lang::resolve_uses(
         g,
         &sources.lang,
         file_pkg,
-        &inputs.manifests.go_modules,
+        go_modules,
         &ts_set,
         &mut imports.file_imports,
         &mut imports.pkg_actual,
         &mut externals_lang,
-        &inputs.ts_aliases,
+        ts_aliases,
     );
     for (pkg, exts) in externals_lang {
         if let Some(n) = g.nodes.get_mut(&pkg) {
@@ -864,7 +1233,7 @@ fn link_lang_edges(
         }
     }
     let (ts_name_imports, ts_ns_imports) =
-        crate::lang::ts_import_binding_maps(&sources.lang, &ts_set, &inputs.ts_aliases);
+        crate::lang::ts_import_binding_maps(&sources.lang, &ts_set, ts_aliases);
     crate::lang::emit_calls(
         g,
         &sources.lang,
@@ -1005,6 +1374,35 @@ fn resolve_crate_item(
     None
 }
 
+fn rust_cross_file_target_ok(
+    tf: &str,
+    f: &str,
+    qual: &str,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+    own_pkg: &str,
+) -> bool {
+    if tf == f {
+        return true;
+    }
+    let Some(pf) = parsed.get(tf) else {
+        return true;
+    };
+    let Some(s) = pf.symbols.iter().find(|s| s.qual == qual) else {
+        return true;
+    };
+    if s.is_test || s.in_cfg_test {
+        return false;
+    }
+    if tf.ends_with(".rs") && !own_pkg.is_empty() && !s.is_pub {
+        let tp = file_pkg.get(tf).cloned().unwrap_or_default();
+        if !tp.is_empty() && tp != own_pkg {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_workspace_path(path: &[String], crate_to_pkg: &HashMap<String, String>) -> bool {
     let first = match path.first() {
         Some(f) => f,
@@ -1026,6 +1424,8 @@ fn add_call_edges(
     modules: &ModuleMaps,
     imports: &mut ImportMaps,
     ws_fn_names: &HashSet<String>,
+    only: Option<&HashSet<String>>,
+    changed_names: &HashSet<String>,
 ) -> HashMap<String, (u64, u64)> {
     let mut unresolved: HashMap<String, (u64, u64)> = HashMap::new();
     for (f, pf) in parsed {
@@ -1069,6 +1469,14 @@ fn add_call_edges(
             }
         }
         for call in &pf.calls {
+            if call.local_bound {
+                continue;
+            }
+            if let Some(only) = only {
+                if !only.contains(f) && !changed_names.contains(&call.callee) {
+                    continue;
+                }
+            }
             let caller_id = if call.caller.is_empty() {
                 format!("file:{f}")
             } else {
@@ -1098,6 +1506,10 @@ fn add_call_edges(
                         &modules.mod_reexports,
                         &modules.val_reexports,
                     ) {
+                        if !rust_cross_file_target_ok(&tf, f, &qual, parsed, file_pkg, &own_pkg) {
+                            added += 1;
+                            continue;
+                        }
                         let is_test = parsed
                             .get(&tf)
                             .and_then(|tpf| tpf.symbols.iter().find(|s| s.qual == qual))
@@ -1133,6 +1545,9 @@ fn add_call_edges(
                         &modules.mod_reexports,
                         &modules.val_reexports,
                     ) {
+                        if !rust_cross_file_target_ok(&tf, f, &qual, parsed, file_pkg, &own_pkg) {
+                            continue;
+                        }
                         let is_test = parsed
                             .get(&tf)
                             .and_then(|tpf| tpf.symbols.iter().find(|s| s.qual == qual))
@@ -1188,6 +1603,7 @@ fn add_call_edges(
                                     if s2.kind == "fn"
                                         && s2.name == call.callee
                                         && (!call.method || s2.in_impl)
+                                        && rust_cross_file_target_ok(tf, f, &s2.qual, parsed, file_pkg, &own_pkg)
                                     {
                                         let id = if s2.is_test {
                                             format!("test:{tf}::{}", s2.qual)
@@ -1402,10 +1818,12 @@ fn write_outputs(
     out_dir: &Path,
     disc: &Discovered,
     cochange: &[(String, String, u64)],
+    vacuum: bool,
+    abi_names: &[String],
 ) -> Result<(PathBuf, PathBuf), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let graph_path = out_dir.join("graph.db");
-    g.to_db(&graph_path).map_err(|e| format!("write graph: {e}"))?;
+    g.to_db_opts(&graph_path, vacuum).map_err(|e| format!("write graph: {e}"))?;
     {
         let conn = rusqlite::Connection::open(&graph_path).map_err(|e| format!("open {}: {e}", graph_path.display()))?;
         let pairs: Vec<Value> = cochange
@@ -1417,6 +1835,12 @@ fn write_outputs(
             rusqlite::params![serde_json::to_string(&pairs).map_err(|e| e.to_string())?],
         )
         .map_err(|e| format!("write cochange meta: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('abi_names', ?1)",
+            rusqlite::params![serde_json::to_string(abi_names).map_err(|e| e.to_string())?],
+        )
+        .map_err(|e| format!("write abi_names meta: {e}"))?;
+
     }
     let sources_dir = out_dir.join("sources");
     for f in disc.rust.iter().chain(disc.go.iter()).chain(disc.ts.iter()).chain(disc.docs.iter()) {

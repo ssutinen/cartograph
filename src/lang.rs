@@ -56,6 +56,9 @@ pub fn add_symbol(
     binary_kind: &str,
 ) {
     let parent = scope.join("::");
+    let is_pub = node
+        .children(&mut node.walk())
+        .any(|c| c.kind() == "visibility_modifier" && c.utf8_text(src).unwrap_or("").trim() == "pub");
     symbols.push(Symbol {
         span: (node.start_byte(), node.end_byte()),
         loc: (node.end_position().row - node.start_position().row + 1) as u64,
@@ -67,6 +70,8 @@ pub fn add_symbol(
         is_test,
         in_impl,
         parent,
+        is_pub,
+        in_cfg_test: false,
     });
 }
 
@@ -75,12 +80,54 @@ pub fn parse_all(
     go: &[String],
     ts: &[String],
 ) -> Result<(BTreeMap<String, ParsedFile>, BTreeMap<String, String>), String> {
+    parse_all_cached(root, go, ts, None)
+}
+
+pub fn parse_all_cached(
+    root: &Path,
+    go: &[String],
+    ts: &[String],
+    cache: Option<&Path>,
+) -> Result<(BTreeMap<String, ParsedFile>, BTreeMap<String, String>), String> {
+    let cached_parse = |cache: Option<&Path>, key: &str, src: &[u8], parse: &dyn Fn() -> ParsedFile| -> ParsedFile {
+        let h = {
+            use std::hash::{Hash, Hasher};
+            let mut hh = std::collections::hash_map::DefaultHasher::new();
+            src.hash(&mut hh);
+            hh.finish()
+        };
+        if let Some(dir) = cache {
+            let path = dir.join(format!("{}.json", {
+                use std::hash::{Hash, Hasher};
+                let mut hh = std::collections::hash_map::DefaultHasher::new();
+                key.as_bytes().hash(&mut hh);
+                hh.finish()
+            }));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if v["content_hash"].as_u64() == Some(h) && v["version"].as_u64() == Some(crate::index::PARSE_CACHE_VERSION) {
+                        if let Ok(pf) = serde_json::from_value::<ParsedFile>(v["parsed"].clone()) {
+                            return pf;
+                        }
+                    }
+                }
+            }
+            let pf = parse();
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(
+                &path,
+                serde_json::to_string(&serde_json::json!({"version": crate::index::PARSE_CACHE_VERSION, "content_hash": h, "parsed": pf})).unwrap_or_default(),
+            );
+            return pf;
+        }
+        parse()
+    };
     let mut parsed: BTreeMap<String, ParsedFile> = BTreeMap::new();
     let mut lang_of: BTreeMap<String, String> = BTreeMap::new();
     let mut shared_results: HashMap<String, Vec<String>> = HashMap::new();
     for f in go {
         let src = std::fs::read(root.join(f)).map_err(|e| format!("read {f}: {e}"))?;
-        let pf = goparse::parse_go(f, &src);
+        let pf = cached_parse(cache, f, &src, &|| goparse::parse_go(f, &src));
         shared_results.extend(pf.results.clone());
         parsed.insert(f.clone(), pf);
         lang_of.insert(f.clone(), "go".to_string());
@@ -99,9 +146,11 @@ pub fn parse_all(
             (src.clone(), "typescript".to_string())
         };
         let tsx = f.ends_with(".tsx") || f.ends_with(".svelte");
-        let mut pf = tsparse::parse_ts(f, &content, tsx);
+        let hash_src: &[u8] = if f.ends_with(".svelte") { &src } else { &content };
+        let mut pf = cached_parse(cache, f, hash_src, &|| tsparse::parse_ts(f, &content, tsx));
         if f.ends_with(".svelte") {
             pf.calls.extend(tsparse::svelte_markup_calls(&src));
+            pf.field_uses.extend(tsparse::svelte_markup_field_uses(&src));
         }
         parsed.insert(f.clone(), pf);
         lang_of.insert(f.clone(), lang);
@@ -385,6 +434,9 @@ pub fn emit_calls(
             }
         }
         for call in &pf.calls {
+            if call.local_bound {
+                continue;
+            }
             let caller_id = if call.caller.is_empty() {
                 format!("file:{f}")
             } else {
@@ -670,3 +722,97 @@ pub fn add_config_edges(
 pub fn rust_parse(path: &str, src: &[u8]) -> ParsedFile {
     rustparse::parse_file(path, src)
 }
+
+pub fn add_field_nodes_and_edges(
+    g: &mut Graph,
+    parsed: &BTreeMap<String, ParsedFile>,
+    file_pkg: &HashMap<String, String>,
+) {
+    let mut field_index: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut type_files: HashMap<String, Vec<String>> = HashMap::new();
+    for (f, pf) in parsed {
+        for (tn, fields) in &pf.structs {
+            type_files.entry(tn.clone()).or_default().push(f.clone());
+            for (field, ty) in fields {
+                let id = format!("symbol:{f}::{tn}::{field}");
+                if !g.nodes.contains_key(&id) {
+                    let mut n = Node::new(&id, KIND_SYMBOL);
+                    n.label = Some(field.clone());
+                    n.path = Some(f.clone());
+                    n.symbol_kind = Some("field".to_string());
+                    n.signature = Some(format!("{tn}::{field}: {ty}"));
+                    n.package = file_pkg.get(f).cloned().filter(|p| !p.is_empty());
+                    g.add_node(n);
+                    let parent = if g.nodes.contains_key(&format!("symbol:{f}::{tn}")) {
+                        format!("symbol:{f}::{tn}")
+                    } else {
+                        format!("file:{f}")
+                    };
+                    g.add_edge(&parent, &id, EDGE_CONTAINS, CONF_CERTAIN, None);
+                }
+                field_index
+                    .entry((tn.clone(), field.clone()))
+                    .or_default()
+                    .push(f.clone());
+            }
+        }
+    }
+    let mut by_field: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for ((tn, field), files) in &field_index {
+        for f in files {
+            by_field.entry(field.clone()).or_default().push((tn.clone(), f.clone()));
+        }
+    }
+    for (f, pf) in parsed {
+        for fu in &pf.field_uses {
+            let caller_id = if fu.caller.is_empty() {
+                format!("file:{f}")
+            } else {
+                let s = format!("symbol:{f}::{}", fu.caller);
+                if g.nodes.contains_key(&s) { s } else { format!("test:{f}::{}", fu.caller) }
+            };
+            if !g.nodes.contains_key(&caller_id) {
+                continue;
+            }
+            let mut targets: Vec<(String, String)> = Vec::new();
+            if !fu.type_name.is_empty() {
+                if let Some(files) = type_files.get(&fu.type_name) {
+                    for tf in files {
+                        if field_index.contains_key(&(fu.type_name.clone(), fu.field.clone())) {
+                            targets.push((fu.type_name.clone(), tf.clone()));
+                        }
+                    }
+                }
+            } else if let Some(list) = by_field.get(&fu.field) {
+                targets = list.clone();
+            }
+            targets.sort();
+            targets.dedup();
+            let kind = if fu.write { EDGE_CONSTRUCTS } else { EDGE_READS };
+            match targets.len() {
+                0 => {}
+                1 => {
+                    let (tn, tf) = &targets[0];
+                    let tid = format!("symbol:{tf}::{tn}::{}", fu.field);
+                    if g.nodes.contains_key(&tid) {
+                        if tf == f {
+                            g.add_edge(&caller_id, &tid, kind, CONF_CERTAIN, None);
+                        } else {
+                            g.add_edge(&caller_id, &tid, kind, CONF_INFERRED, Some("field-type-match"));
+                        }
+                    }
+                }
+                _ => {
+                    for (tn, tf) in &targets {
+                        let tid = format!("symbol:{tf}::{tn}::{}", fu.field);
+                        if g.nodes.contains_key(&tid) {
+                            g.add_edge(&caller_id, &tid, kind, CONF_INFERRED, Some("field-name-ambiguous"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+

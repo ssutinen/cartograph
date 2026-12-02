@@ -302,14 +302,17 @@ fn trace_adapt_llvm_cov_and_evidence_uncertainty() {
 
     let o = query(&graph, &["coverage", "symbol:crates/alpha/src/lib.rs::run", "--observed", "--json"]);
     assert_eq!(o.status.code(), Some(1), "no per-test spans -> empty result, but doc still printed");
-    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let stdout_text = String::from_utf8_lossy(&o.stdout);
+    let out_lines: Vec<&str> = stdout_text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(out_lines.len(), 1, "coverage --observed prints exactly one result line: {stdout_text}");
+    let v: Value = serde_json::from_str(out_lines[0]).unwrap();
     assert_eq!(v["observed"], true);
     assert_eq!(v["executed"], true);
     assert_eq!(v["executed_hits"], 3);
     assert_eq!(v["tests"].as_array().unwrap().len(), 0);
     assert!(v["attribution"].as_str().unwrap().contains("session-level"));
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("zero-observed"), "machine-readable reason: {err}");
+    assert!(err.contains("zero-observed"), "machine-readable reason stays on stderr: {err}");
 
     let obs_db = graph.join("observed.db");
     let bak = graph.join("observed.db.bak");
@@ -396,4 +399,94 @@ fn trace_adapt_go_test_emits_span_events() {
     assert_eq!(v["executed"], true);
     assert_eq!(v["spans"][0]["status"], "pass");
     assert_eq!(v["spans"][0]["duration_ms"], 4, "span duration from go Elapsed: {v}");
+}
+
+#[test]
+fn coverage_observed_with_zero_events_prints_one_line() {
+    let dir = fixture_dir("cov-one-line");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let traces = graph.join("traces");
+    write_trace(
+        &traces,
+        "rust-test-20260301T000000-1.trace",
+        &[
+            r#"{"t":0,"span":"s1","runtime":"rust-test","event":"span_begin","confidence":"certain","test_id":"test:crates/alpha/src/lib.rs::test_run"}"#,
+            r#"{"t":1,"span":"s1","runtime":"rust-test","event":"call","confidence":"certain","from":"test:crates/alpha/src/lib.rs::test_run","to":"symbol:crates/alpha/src/lib.rs::run"}"#,
+            r#"{"t":2,"span":"s1","runtime":"rust-test","event":"span_end","confidence":"certain","status":"pass"}"#,
+        ],
+    );
+    let g = graph.join("graph.db");
+    let t = traces.to_str().unwrap();
+    let o = trace_cmd(&["record", "--graph", g.to_str().unwrap(), "--traces", t]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = trace_cmd(&["merge", "--graph", g.to_str().unwrap(), "--traces", t, "--out", graph.join("observed.db").to_str().unwrap(), "--root", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let mut cmd = carto();
+    cmd.args(["query", "coverage", "symbol:crates/alpha/src/util.rs::helper", "--observed", "--graph"])
+        .arg(graph.join("graph.db"));
+    let o = run(&mut cmd);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "coverage --observed must print exactly one line, got: {stdout}");
+    let v: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["observed"], true);
+    assert_eq!(v["executed"], false);
+}
+
+#[test]
+fn trace_adapt_cargo_test_resolves_duplicate_names_by_binary() {
+    let dir = std::env::temp_dir().join(format!("carto-fixture-adapt-dup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let files: &[(&str, &str)] = &[
+        (".gitignore", "/.carto\n"),
+        (".carto.toml", "languages = [\"rust\"]\n\n[repo]\nname = \"dup\"\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/cap-one/Cargo.toml", "[package]\nname = \"cap-one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/cap-one/tests/dispatch_test.rs",
+            "#[test]\nfn json_seam_round_trips_the_tagged_form() {}\n#[test]\nfn unique_to_one() {}\n",
+        ),
+        ("crates/cap-two/Cargo.toml", "[package]\nname = \"cap-two\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "crates/cap-two/tests/dispatch_test.rs",
+            "#[test]\nfn json_seam_round_trips_the_tagged_form() {}\n",
+        ),
+    ];
+    for (path, content) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    git(&dir, &["init", "-q"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["add", "-A"], "2026-01-01T00:00:00+00:00");
+    git(&dir, &["commit", "-qm", "initial"], "2026-01-01T00:00:00+00:00");
+    index(&dir, ".carto");
+    let graph = dir.join(".carto");
+    let input = dir.join("out.txt");
+    fs::write(
+        &input,
+        "     Running tests/dispatch_test.rs (target/debug/build/cap-two/abc123/out/dispatch_test-abc123)\n\nrunning 2 tests\ntest json_seam_round_trips_the_tagged_form ... ok\ntest unique_to_one ... FAILED\n",
+    )
+    .unwrap();
+    let out_dir = graph.join("traces");
+    let mut cmd = carto();
+    cmd.args([
+        "trace", "adapt", "cargo-test",
+        "--graph", graph.join("graph.db").to_str().unwrap(),
+        "--input", input.to_str().unwrap(),
+        "--out-dir", out_dir.to_str().unwrap(),
+    ]);
+    let o = run(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "adapt: {}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = stdout_json(&o);
+    assert_eq!(v["resolved"], 1, "duplicate name resolves inside the current binary: {v}");
+    assert_eq!(v["unresolved"][0], "unique_to_one", "name not in cap-two stays unresolved: {v}");
+    let out_path = out_dir.join(v["out"].as_str().unwrap().rsplit('/').next().unwrap());
+    let text = fs::read_to_string(&out_path).unwrap();
+    assert!(
+        text.contains("test:crates/cap-two/tests/dispatch_test.rs::json_seam_round_trips_the_tagged_form"),
+        "resolved to the cap-two copy, not cap-one: {text}"
+    );
 }

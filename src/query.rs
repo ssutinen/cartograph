@@ -5,7 +5,7 @@ mod io;
 mod simple;
 mod traverse;
 
-pub use analysis::{dupes, suggest};
+pub use analysis::{dupes, dupes_protocol, suggest};
 pub use common::require;
 pub use evidence::{coverage_observed, drift, observed, open_observed_opt};
 pub use io::{diff, grep, source};
@@ -32,6 +32,10 @@ pub enum Verb {
         depth: usize,
         #[arg(long)]
         external: bool,
+        #[arg(long)]
+        full: bool,
+        #[arg(long, value_delimiter = ',')]
+        fields: Vec<String>,
     },
     Search {
         term: String,
@@ -46,6 +50,10 @@ pub enum Verb {
         types: Vec<String>,
         #[arg(long, default_value = "in")]
         direction: String,
+        #[arg(long)]
+        full: bool,
+        #[arg(long, value_delimiter = ',')]
+        fields: Vec<String>,
     },
     Cycles {
         #[arg(long, default_value_t = 2)]
@@ -121,6 +129,12 @@ pub enum Verb {
         threshold: f64,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long)]
+        protocol: bool,
+        #[arg(long, num_args = 2)]
+        between: Option<Vec<String>>,
+        #[arg(long = "by")]
+        by: Option<String>,
     },
     Suggest {
         id: String,
@@ -148,7 +162,7 @@ impl Resp {
 pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
     match verb {
         Verb::Node { id } => simple::node(db, id),
-        Verb::Deps { id, in_, out, both, types, depth, external } => {
+        Verb::Deps { id, in_, out, both, types, depth, external, .. } => {
             let dir = if *both || (!in_ && !out) {
                 "both"
             } else if *in_ {
@@ -159,7 +173,7 @@ pub fn execute(db: &Connection, verb: &Verb) -> Result<Resp, String> {
             traverse::deps(db, id, dir, types, *depth, *external)
         }
         Verb::Search { term, kind, limit } => simple::search(db, term, kind.as_deref(), *limit),
-        Verb::Impact { id, types, direction } => traverse::impact(db, id, types, direction),
+        Verb::Impact { id, types, direction, .. } => traverse::impact(db, id, types, direction),
         Verb::Cycles { min, file } => simple::cycles(db, *min, *file),
         Verb::Hotspots { top } => simple::hotspots(db, *top),
         Verb::Trace { a, b, max_paths, types } => traverse::trace(db, a, b, *max_paths, types),
